@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/radbas/oidc.cr/actions/workflows/ci.yml/badge.svg)](https://github.com/radbas/oidc.cr/actions/workflows/ci.yml)
 
-OpenID Connect client for Crystal: the authorization code flow with PKCE, against any provider (Microsoft Entra ID, Google, Keycloak, Zitadel, Pocket ID, Authentik, …). It discovers the provider, builds the authorization URI, exchanges the code and returns the verified claims of the ID token. What the claims mean for your accounts is up to you.
+OpenID Connect client for Crystal: the authorization code flow with PKCE, against any provider (Microsoft Entra ID, Google, Keycloak, Zitadel, Pocket ID, Authentik, …). It discovers the provider, builds the authorization URI, checks the callback, exchanges the code and returns the verified claims of the ID token along with the tokens. What the claims mean for your accounts is up to you.
 
-It builds on the standard library's `OAuth2::Client` and on [crystal-community/jwt](https://github.com/crystal-community/jwt).
+It builds on [crystal-community/jwt](https://github.com/crystal-community/jwt).
 
 ## Installation
 
@@ -27,42 +27,56 @@ require "radbas-oidc"
 provider = Radbas::OIDC::Provider.new(
   issuer: "https://login.example.com",
   client_id: "my-app",
-  client_secret: ENV["OIDC_CLIENT_SECRET"],
+  client_secret: ENV["OIDC_CLIENT_SECRET"], # nil for a public client (PKCE only)
   redirect_uri: "https://app.example.com/auth/callback",
   scopes: "openid email profile", # the default
 )
 
-# 1. Start the login. Keep state, nonce and verifier until the callback, e.g. in a short-lived
-#    HttpOnly cookie, and send the user to the provider.
-state = Radbas::OIDC.random_token
-nonce = Radbas::OIDC.random_token
-verifier = Radbas::OIDC::PKCE.verifier
-redirect_to provider.authorize_uri(state, nonce, verifier)
+# 1. Start the login. The request holds a random state, nonce and PKCE verifier. Keep it until
+#    the callback, e.g. as JSON in a short-lived HttpOnly cookie, and send the user to the provider.
+request = Radbas::OIDC::AuthorizationRequest.new
+cookies["oidc"] = request.to_json
+redirect_to provider.authorize_uri(request)
 
-# 2. The callback: compare `state` with the kept one (in constant time), then exchange the code.
-claims = provider.exchange(params["code"], verifier, nonce)
+# 2. The callback: pass its query and the kept request. This checks `iss` and `state`, raises for an
+#    error response, exchanges the code and verifies the ID token.
+request = Radbas::OIDC::AuthorizationRequest.from_json(cookies["oidc"])
+login = provider.callback(query_params, request)
+
+claims = login.claims
 claims.issuer          # => "https://login.example.com"
 claims.subject         # => "248289761001", stable per issuer: link accounts by issuer and subject
 claims.email           # => "ada@example.com"
 claims.email_verified? # => true, false if the claim is missing
 claims.name            # => "Ada Lovelace"
 claims.raw             # => every claim, as JSON::Any
+
+tokens = login.tokens
+tokens.access_token  # e.g. for the UserInfo endpoint or an API
+tokens.refresh_token # => String?
+tokens.expires_in    # => Int64?, in seconds
 ```
 
 ### Behavior
 
-- **Discovery** (`<issuer>/.well-known/openid-configuration`) happens on first use and is cached, so your application starts while the provider is down. A failed discovery is tried again on the next call. The `issuer` in the document must equal the configured one exactly, trailing slash included.
-- **Keys** come from the provider's `jwks_uri` and are cached. A token that names an unknown key fetches the key set again (key rotation), at most once per minute.
-- **The client authenticates** at the token endpoint with `client_secret_basic`, or with `client_secret_post` if that is all the provider offers.
+- **Discovery** (`<issuer>/.well-known/openid-configuration`) happens on first use and is cached, so your application starts while the provider is down. A failed discovery is tried again on the next call. The `issuer` in the document must equal the configured one exactly, trailing slash included. If the provider lists `code_challenge_methods_supported`, the list must include `S256`.
+- **HTTPS** is required for the issuer and every endpoint. Plain http is allowed only on `localhost`, `127.0.0.1` and `[::1]`, for development.
+- **Keys** come from the provider's `jwks_uri` and are cached for at most an hour, so a key the provider withdraws stops being trusted. A token that names an unknown key fetches the key set again (key rotation), at most once per minute.
+- **The callback** is checked before the code is exchanged:
+  - `iss` must be the issuer if present, and is required if the provider says it sends it (RFC 9207, against mix-up attacks).
+  - `state` must match the request's, compared in constant time.
+  - An `error` response raises an `AuthorizationError` (RFC 6749, section 4.1.2.1).
+- **The client authenticates** at the token endpoint with `client_secret_basic` (credentials form-urlencoded as RFC 6749, section 2.3.1, requires), with `client_secret_post` if that is all the provider offers, or, without a secret, as a public client (`none`). The token response's `token_type` must be `Bearer`.
 - **ID tokens are verified** as OpenID Connect Core 1.0, section 3.1.3.7, asks:
-  - The algorithm must be RS256, RS384, RS512, ES256 or ES384, and one the provider names in `id_token_signing_alg_values_supported`. `none` and the HMAC algorithms are never accepted, which also rules out alg confusion with a public key.
-  - The key is found by `kid` (without one, the only key that fits), and its type and curve must fit the algorithm.
-  - `iss` must equal the issuer, `aud` must contain the client id, and `azp` must be the client id if there are several audiences or `azp` is present. `sub` and `nonce` must be present, and the nonce must match.
+  - The algorithm must be RS256, RS384, RS512, ES256 or ES384, and one the provider names in `id_token_signing_alg_values_supported`. `none` and the HMAC algorithms are never accepted, which also rules out alg confusion with a public key. Tokens with critical header parameters (`crit`) are refused.
+  - The key is found by `kid` (without one, the only key that fits), and its type, curve, `use` and `key_ops` must fit the algorithm.
+  - `iss` must equal the issuer, and `aud` must contain the client id. Further audiences are accepted only if `azp` is the client id, and an `azp` must always be the client id. This is stricter than errata set 2, which leaves `azp` to extensions. `sub` and `nonce` must be present, and the nonce must match.
   - `exp` must lie in the future, and `iat` and `nbf`, if present, not, each with 60 seconds of leeway.
 - **Errors** are subclasses of `Radbas::OIDC::Error`:
-  - `VerificationError`: the login was refused. The provider refused the code (`invalid_grant`, e.g. a wrong PKCE verifier or a used code), or the ID token failed verification.
+  - `VerificationError`: the login was refused. The callback doesn't belong to the request, the provider refused the code (`invalid_grant`, e.g. a wrong PKCE verifier or a used code), or the ID token failed verification.
+    - `AuthorizationError`: the provider answered with an error. `#error` is its code, e.g. `access_denied` when the user declined; `#description` is for developers, not users.
   - `ProviderError`: the provider couldn't be reached or answered badly. `DiscoveryError` is one of them.
-- A `Provider` can be shared between fibers and threads.
+- A `Provider` can be shared between fibers and threads. Its `inspect` leaves out the client secret.
 - HTTP requests to the provider time out after 5 seconds connecting and 10 seconds reading.
 
 ## Development
