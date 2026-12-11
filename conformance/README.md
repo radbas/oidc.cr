@@ -11,7 +11,7 @@ Running the suite is free. Certification itself is a separate, paid step that th
 
 1. Log in at https://www.certification.openid.net and create a test plan:
    - Choose one of the plans above. Set the client registration to `static_client` and the request type to `plain_http_request` where the plan asks.
-   - Configure the client with an alias, a client id, a client secret and the redirect URI `http://localhost:8080/callback`, e.g.:
+   - Configure the client with an alias, a client id, a client secret and the redirect URI. An http redirect URI is fine for the code flow. Use a secret without special characters, to keep HTTP Basic simple. For example:
 
      ```json
      {
@@ -43,12 +43,17 @@ Each module gets its own `Provider`, so discovery and keys are fetched fresh per
 
 ## What to expect
 
-- **`oidcc-client-test`, `oidcc-client-test-client-secret-basic`, `oidcc-client-test-scope-userinfo-claims`, `oidcc-client-test-kid-absent-single-jwks`, `oidcc-client-test-idtoken-sig-rs256`**: the login and UserInfo are accepted.
-- **`oidcc-client-test-invalid-iss`, `-missing-sub`, `-invalid-aud`, `-missing-iat`, `-nonce-invalid`, `-invalid-sig-rs256`, `-kid-absent-multiple-jwks`**: the login is refused.
+Checked against the suite's source (`net.openid.conformance.openid.client`). The suite only sees requests, not errors in the relying party, so it judges by which requests arrive:
+
+- **A module that expects success** finishes when the UserInfo request arrives. That is why the relying party always calls `#userinfo`.
+- **A module with a defective ID token** (`invalid-iss`, `missing-sub`, `invalid-aud`, `missing-iat`, `nonce-invalid`, `invalid-sig-rs256`) passes when no UserInfo request follows the token request within `waitTimeoutSeconds` (5 by default). Here the library refuses the login.
 - **`oidcc-client-test-userinfo-invalid-sub`**: the login is accepted and the UserInfo response refused.
-- **`oidcc-client-test-idtoken-sig-none`**: the login is refused, because unsigned tokens are never accepted. The suite reports this as SKIPPED, which counts as a pass.
-- **Key rotation:** the library fetches the key set again for an unknown key at most once a minute. If a module rotates its keys between two logins, wait a minute before the second.
-- **Config plan discovery:** a discovery document naming another issuer makes the start page report a `DiscoveryError`.
+- **`oidcc-client-test-kid-absent-multiple-jwks`**: refusing is one of the two allowed outcomes. The library refuses because more than one key fits.
+- **`oidcc-client-test-idtoken-sig-none`**: the library refuses unsigned tokens, so the module ends SKIPPED, which counts as a pass.
+- **Unusable keys:** every module but the two `kid-absent` ones also publishes five keys the client must ignore, such as an unknown key type or an unknown `alg`. The library skips them.
+- **The ID tokens** are signed with RS256 unless the client configuration sets `id_token_signed_response_alg`.
+- **`oidcc-client-test-discovery-issuer-mismatch`** fails if an authorization request arrives. The start page reports a `DiscoveryError` instead.
+- **`oidcc-client-test-signing-key-rotation`** needs two logins. Every authorization request after the first serves new keys, and the module finishes after a second key set request and a second UserInfo request. The library fetches the key set again for an unknown key at most once a minute. So **wait a minute after the first login**: a second login sooner is refused with "no key". The module keeps waiting, though, so another login a minute later still finishes it.
 
 A plan passes when no module ends FAILED or INTERRUPTED.
 
