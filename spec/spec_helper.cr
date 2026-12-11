@@ -55,6 +55,15 @@ class FakeProvider
   property challenge_methods : Array(String)? = %w[S256]
   # The base of the advertised endpoints, `#issuer` by default.
   property endpoint_base : String?
+  # Whether discovery names the UserInfo endpoint.
+  property? userinfo = true
+  # The advertised UserInfo endpoint, `<base>/userinfo` by default.
+  property userinfo_url : String?
+  # The UserInfo response for a valid access token, as JSON.
+  property userinfo_body = %({"sub": "user-1", "email": "ada@example.com", "email_verified": true, "name": "Ada"})
+  property userinfo_content_type = "application/json"
+  # The `Authorization` header of the last UserInfo request.
+  getter userinfo_authorization : String?
   getter discoveries = 0
   getter key_fetches = 0
   # How the client authenticated at the token endpoint: `basic`, `post` or `none`.
@@ -123,6 +132,7 @@ class FakeProvider
         authorization_endpoint:                         "#{base}/authorize?prompt=login",
         token_endpoint:                                 "#{base}/token",
         jwks_uri:                                       "#{base}/jwks",
+        userinfo_endpoint:                              (@userinfo_url || "#{base}/userinfo" if @userinfo),
         id_token_signing_alg_values_supported:          @algorithms,
         token_endpoint_auth_methods_supported:          @auth_methods,
         code_challenge_methods_supported:               @challenge_methods,
@@ -134,6 +144,8 @@ class FakeProvider
       {keys: @keys.map(&.jwk)}.to_json(response)
     when "/token"
       token(context)
+    when "/userinfo"
+      userinfo(context)
     else
       response.status = :not_found
     end
@@ -167,6 +179,19 @@ class FakeProvider
       refresh_token: "rt",
       id_token:      id_token(grant.nonce),
     }.to_json(response)
+  end
+
+  # Answers for the access token `at` (RFC 6750, section 2.1).
+  private def userinfo(context : HTTP::Server::Context) : Nil
+    response = context.response
+    @userinfo_authorization = authorization = context.request.headers["Authorization"]?
+    unless authorization == "Bearer at"
+      response.status = :unauthorized
+      response.headers["WWW-Authenticate"] = %(Bearer error="invalid_token")
+      return
+    end
+    response.content_type = @userinfo_content_type
+    response.print(@userinfo_body)
   end
 
   private def client_authenticated?(request : HTTP::Request, form : URI::Params) : Bool

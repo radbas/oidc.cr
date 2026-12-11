@@ -10,7 +10,8 @@
 #
 # # the callback: check the response and exchange the code
 # login = provider.callback(query_params, request)
-# login.claims.subject # => "248289761001"
+# login.claims.subject           # => "248289761001"
+# provider.userinfo(login).email # => "ada@example.com"
 # ```
 #
 # Discovery is lazy, on first use, and then cached, so an application starts while the provider
@@ -157,6 +158,38 @@ class Radbas::OIDC::Provider
     Claims.new(payload)
   end
 
+  # The claims from the UserInfo endpoint for the user of *login*, with its access token.
+  def userinfo(login : Login) : UserInfo
+    userinfo(login.tokens.access_token, login.claims.subject)
+  end
+
+  # The claims from the UserInfo endpoint (OpenID Connect Core 1.0, section 5.3) for *access_token*,
+  # e.g. a refreshed one. *subject* is the `sub` of the user's ID token: the response must be about
+  # the same user (section 5.3.2).
+  #
+  # Raises `VerificationError` if the response is about another user, `ProviderError` if the
+  # provider has no UserInfo endpoint, refuses the token, e.g. an expired one, or answers badly.
+  # Signed or encrypted responses (`application/jwt`) are not supported.
+  def userinfo(access_token : String, subject : String) : UserInfo
+    url = discover.userinfo_endpoint || raise ProviderError.new("the provider has no UserInfo endpoint")
+    headers = HTTP::Headers{"Accept" => "application/json", "Authorization" => "Bearer #{access_token}"}
+    response = with_client(url) { |client, uri| client.get(uri.request_target, headers: headers) }
+    unless response.success?
+      # RFC 6750, section 3: the error is in the WWW-Authenticate header
+      error = response.headers["WWW-Authenticate"]?.try { |challenge| " (#{challenge})" }
+      raise ProviderError.new("the UserInfo endpoint answered #{response.status_code}#{error}")
+    end
+    if response.mime_type.try(&.media_type) == "application/jwt"
+      raise ProviderError.new("signed or encrypted UserInfo responses are not supported")
+    end
+    claims = parse("the UserInfo response") { JSON.parse(response.body) }
+    raise ProviderError.new("the UserInfo response is not an object") unless claims.as_h?
+    unless claims["sub"]?.try(&.as_s?) == subject
+      raise VerificationError.new("UserInfo: the subject is not the ID token's")
+    end
+    UserInfo.new(claims)
+  end
+
   private def fetch_metadata : Metadata
     url = "#{@issuer.chomp('/')}/.well-known/openid-configuration"
     metadata = begin
@@ -167,7 +200,9 @@ class Radbas::OIDC::Provider
     unless metadata.issuer == @issuer
       raise DiscoveryError.new("discovery names the issuer #{metadata.issuer}, expected #{@issuer}")
     end
-    {metadata.authorization_endpoint, metadata.token_endpoint, metadata.jwks_uri}.each do |endpoint|
+    endpoints = {metadata.authorization_endpoint, metadata.token_endpoint, metadata.jwks_uri, metadata.userinfo_endpoint}
+    endpoints.each do |endpoint|
+      next unless endpoint
       raise DiscoveryError.new("discovery names an endpoint without https: #{endpoint}") unless secure?(endpoint)
     end
     if (methods = metadata.code_challenge_methods_supported) && !methods.includes?("S256")

@@ -55,6 +55,12 @@ tokens = login.tokens
 tokens.access_token  # e.g. for the UserInfo endpoint or an API
 tokens.refresh_token # => String?
 tokens.expires_in    # => Int64?, in seconds
+
+# 3. Optional: more claims from the UserInfo endpoint, for the same user.
+info = provider.userinfo(login)
+info.subject # => "248289761001", the ID token's
+info.email   # => "ada@example.com"
+info.raw     # => every claim, as JSON::Any
 ```
 
 ### Behavior
@@ -71,7 +77,8 @@ tokens.expires_in    # => Int64?, in seconds
   - The algorithm must be RS256, RS384, RS512, ES256 or ES384, and one the provider names in `id_token_signing_alg_values_supported`. `none` and the HMAC algorithms are never accepted, which also rules out alg confusion with a public key. Tokens with critical header parameters (`crit`) are refused.
   - The key is found by `kid` (without one, the only key that fits), and its type, curve, `use` and `key_ops` must fit the algorithm.
   - `iss` must equal the issuer, and `aud` must contain the client id. Further audiences are accepted only if `azp` is the client id, and an `azp` must always be the client id. This is stricter than errata set 2, which leaves `azp` to extensions. `sub` and `nonce` must be present, and the nonce must match.
-  - `exp` must lie in the future, and `iat` and `nbf`, if present, not, each with 60 seconds of leeway.
+  - `exp` must lie in the future. `iat` must be present and not lie in the future, nor `nbf` if present. Each check allows 60 seconds of leeway.
+- **UserInfo** (`#userinfo`) sends the access token as a Bearer header. The response's `sub` must equal the ID token's (OpenID Connect Core 1.0, section 5.3.2). Signed or encrypted responses (`application/jwt`) are not supported.
 - **Errors** are subclasses of `Radbas::OIDC::Error`:
   - `VerificationError`: the login was refused. The callback doesn't belong to the request, the provider refused the code (`invalid_grant`, e.g. a wrong PKCE verifier or a used code), or the ID token failed verification.
     - `AuthorizationError`: the provider answered with an error. `#error` is its code, e.g. `access_denied` when the user declined; `#description` is for developers, not users.

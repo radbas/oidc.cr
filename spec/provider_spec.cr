@@ -125,6 +125,54 @@ describe OIDC::Provider do
     end
   end
 
+  it "requests the UserInfo endpoint with the access token" do
+    with_fake do |fake|
+      provider = fake.provider
+      login = login(fake, provider)
+      info = provider.userinfo(login)
+      fake.userinfo_authorization.should eq "Bearer at"
+      info.subject.should eq "user-1"
+      info.email.should eq "ada@example.com"
+      info.email_verified?.should be_true
+      info.name.should eq "Ada"
+      info.raw["sub"].should eq "user-1"
+      provider.userinfo("at", "user-1").subject.should eq "user-1"
+    end
+  end
+
+  it "refuses UserInfo about another user (Core 5.3.2)" do
+    with_fake do |fake|
+      provider = fake.provider
+      login = login(fake, provider)
+      fake.userinfo_body = %({"sub": "user-2"})
+      expect_raises(OIDC::VerificationError, "subject") { provider.userinfo(login) }
+      fake.userinfo_body = %({"email": "ada@example.com"})
+      expect_raises(OIDC::VerificationError, "subject") { provider.userinfo(login) }
+      fake.userinfo_body = %({"sub": 1})
+      expect_raises(OIDC::VerificationError, "subject") { provider.userinfo(login) }
+    end
+  end
+
+  it "raises a ProviderError when the UserInfo request fails" do
+    with_fake do |fake|
+      provider = fake.provider
+      expect_raises(OIDC::ProviderError, %(answered 401 (Bearer error="invalid_token"))) { provider.userinfo("other", "user-1") }
+      fake.userinfo_body = "[]"
+      expect_raises(OIDC::ProviderError, "not an object") { provider.userinfo("at", "user-1") }
+      fake.userinfo_body = "{"
+      expect_raises(OIDC::ProviderError, "malformed") { provider.userinfo("at", "user-1") }
+      fake.userinfo_content_type = "application/jwt"
+      expect_raises(OIDC::ProviderError, "not supported") { provider.userinfo("at", "user-1") }
+    end
+  end
+
+  it "raises a ProviderError without a UserInfo endpoint" do
+    with_fake do |fake|
+      fake.userinfo = false
+      expect_raises(OIDC::ProviderError, "no UserInfo endpoint") { fake.provider.userinfo("at", "user-1") }
+    end
+  end
+
   it "verifies ES256 and ES384 tokens" do
     with_fake do |fake|
       [EC256, EC384].each do |key|
@@ -299,6 +347,13 @@ describe OIDC::Provider do
     with_fake do |fake|
       fake.endpoint_base = "http://login.example.com"
       expect_raises(OIDC::DiscoveryError, "without https") { fake.provider.discover }
+    end
+  end
+
+  it "needs https for the UserInfo endpoint too" do
+    with_fake do |fake|
+      fake.userinfo_url = "http://login.example.com/userinfo"
+      expect_raises(OIDC::DiscoveryError, "without https: http://login.example.com/userinfo") { fake.provider.discover }
     end
   end
 
