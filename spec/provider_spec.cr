@@ -223,6 +223,24 @@ describe OIDC::Provider do
     end
   end
 
+  it "ignores keys it can't use, as the OpenID conformance suite publishes them (RFC 7517, section 5)" do
+    with_fake do |fake|
+      # from the suite's AddUnusableKeysToServerPublicJwks
+      fake.extra_jwks = [
+        %({"kty": "AKP", "alg": "ML-DSA-9999", "kid": "pq", "use": "sig", "pub": "cHVi"}),
+        %({"kty": "OIDF-CONFORMANCE-UNSUPPORTED", "alg": "OIDF-CONFORMANCE-UNSUPPORTED", "kid": "kty", "use": "sig"}),
+        %({"kty": "RSA", "alg": "RS9999", "kid": "rsa", "use": "sig", "n": "#{RSA2.jwk["n"]}", "e": "AQAB"}),
+        %({"kty": "EC", "crv": "P-256", "alg": "ES9999", "kid": "ec", "use": "sig", "x": "#{EC256.jwk["x"]}", "y": "#{EC256.jwk["y"]}"}),
+        %({"kty": "EC", "crv": "P-9999", "kid": "crv", "use": "sig", "x": "#{EC256.jwk["x"]}", "y": "#{EC256.jwk["y"]}"}),
+      ].map { |json| JSON.parse(json) }
+      fake.keys = [RSA1]
+      verify(fake, fake.provider).subject.should eq "user-1"
+      # without a kid, RSA1 is still the only key that fits
+      fake.sign = ->(claims : Hash(String, JSON::Any)) { JWT.encode(claims, RSA1.pem, :rs256) }
+      verify(fake, fake.provider).subject.should eq "user-1"
+    end
+  end
+
   it "refuses a key whose type doesn't fit the algorithm" do
     with_fake do |fake|
       # an RS256 token naming the EC key

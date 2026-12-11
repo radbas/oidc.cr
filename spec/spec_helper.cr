@@ -39,6 +39,8 @@ class FakeProvider
   getter issuer : String
   property keys : Array(TestKey) = [RSA1, EC256, EC384]
   property signing_key : TestKey = RSA1
+  # Published after `#keys`, e.g. keys the client must ignore.
+  property extra_jwks = [] of JSON::Any
   # The issuer named in discovery, `#issuer` by default.
   property discovery_issuer : String?
   property algorithms = %w[RS256 ES256 ES384]
@@ -141,7 +143,7 @@ class FakeProvider
     when "/jwks"
       @key_fetches += 1
       response.content_type = "application/json"
-      {keys: @keys.map(&.jwk)}.to_json(response)
+      {keys: @keys.map(&.jwk) + @extra_jwks}.to_json(response)
     when "/token"
       token(context)
     when "/userinfo"
