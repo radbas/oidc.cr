@@ -22,15 +22,16 @@ RSA2  = TestKey.load("rsa2", :rs256)
 EC256 = TestKey.load("ec256", :es256)
 EC384 = TestKey.load("ec384", :es384)
 
-CLIENT_ID     = "client"
-CLIENT_SECRET = "s3cret"
+CLIENT_ID = "client"
+# with characters that RFC 6749, section 2.3.1, form-urlencodes for HTTP Basic
+CLIENT_SECRET = "s3cr:t+%"
 REDIRECT_URI  = "http://app.test/callback"
 
 # An OpenID Connect provider on `127.0.0.1` with discovery, a key set and a token endpoint.
 #
 # `#authorize` stands in for the login page: it takes the query of an authorization URI and
-# returns a code. The token endpoint checks the client, the code and the PKCE verifier, and
-# answers with an ID token signed by `#signing_key`, whose claims `#claims` may change.
+# returns the query of the callback. The token endpoint checks the client, the code and the PKCE
+# verifier, and answers with an ID token signed by `#signing_key`, whose claims `#claims` may change.
 class FakeProvider
   # A code handed out by `#authorize`, with what the authorization request carried.
   record Grant, challenge : String, nonce : String, redirect_uri : String
@@ -47,9 +48,16 @@ class FakeProvider
   # Changes the header of the next ID tokens.
   property sign : Proc(Hash(String, JSON::Any), String)?
   property token_status : HTTP::Status? = nil
+  property token_type = "Bearer"
+  property expires_in = JSON::Any.new(300)
+  # Advertised in discovery; `#authorize` adds `iss` to the callback then (RFC 9207).
+  property? iss_parameter = false
+  property challenge_methods : Array(String)? = %w[S256]
+  # The base of the advertised endpoints, `#issuer` by default.
+  property endpoint_base : String?
   getter discoveries = 0
   getter key_fetches = 0
-  # How the client authenticated at the token endpoint, `basic` or `post`.
+  # How the client authenticated at the token endpoint: `basic`, `post` or `none`.
   getter client_auth : String?
 
   @grants = {} of String => Grant
@@ -65,18 +73,21 @@ class FakeProvider
     @server.close
   end
 
-  def provider(issuer : String = @issuer, scopes : String = OIDC::Provider::DEFAULT_SCOPES) : OIDC::Provider
-    OIDC::Provider.new(issuer, CLIENT_ID, CLIENT_SECRET, REDIRECT_URI, scopes)
+  def provider(issuer : String = @issuer, scopes : String = OIDC::Provider::DEFAULT_SCOPES,
+               secret : String? = CLIENT_SECRET) : OIDC::Provider
+    OIDC::Provider.new(issuer, CLIENT_ID, secret, REDIRECT_URI, scopes)
   end
 
-  # The login page: checks the authorization request and returns a code.
-  def authorize(uri : String) : String
+  # The login page: checks the authorization request and returns the query of the callback.
+  def authorize(uri : String) : URI::Params
     params = URI.parse(uri).query_params
     raise "wrong client" unless params["client_id"] == CLIENT_ID && params["response_type"] == "code"
     raise "no S256" unless params["code_challenge_method"] == "S256"
     code = OIDC.random_token
     @grants[code] = Grant.new(params["code_challenge"], params["nonce"], params["redirect_uri"])
-    code
+    callback = URI::Params{"code" => code, "state" => params["state"]}
+    callback["iss"] = @issuer if @iss_parameter
+    callback
   end
 
   # A signed ID token with *nonce* and the default claims, changed by `#claims`.
@@ -106,13 +117,16 @@ class FakeProvider
     when "/.well-known/openid-configuration"
       @discoveries += 1
       response.content_type = "application/json"
+      base = @endpoint_base || @issuer
       {
-        issuer:                                @discovery_issuer || @issuer,
-        authorization_endpoint:                "#{@issuer}/authorize?prompt=login",
-        token_endpoint:                        "#{@issuer}/token",
-        jwks_uri:                              "#{@issuer}/jwks",
-        id_token_signing_alg_values_supported: @algorithms,
-        token_endpoint_auth_methods_supported: @auth_methods,
+        issuer:                                         @discovery_issuer || @issuer,
+        authorization_endpoint:                         "#{base}/authorize?prompt=login",
+        token_endpoint:                                 "#{base}/token",
+        jwks_uri:                                       "#{base}/jwks",
+        id_token_signing_alg_values_supported:          @algorithms,
+        token_endpoint_auth_methods_supported:          @auth_methods,
+        code_challenge_methods_supported:               @challenge_methods,
+        authorization_response_iss_parameter_supported: @iss_parameter,
       }.to_json(response)
     when "/jwks"
       @key_fetches += 1
@@ -143,19 +157,29 @@ class FakeProvider
     unless grant && form["grant_type"]? == "authorization_code" && form["redirect_uri"]? == grant.redirect_uri &&
            OIDC::PKCE.challenge(verifier) == grant.challenge
       response.status = :bad_request
-      {error: "invalid_grant"}.to_json(response)
+      {error: "invalid_grant", error_description: "the code is invalid"}.to_json(response)
       return
     end
-    {access_token: "at", token_type: "Bearer", expires_in: 300, id_token: id_token(grant.nonce)}.to_json(response)
+    {
+      access_token:  "at",
+      token_type:    @token_type,
+      expires_in:    @expires_in,
+      refresh_token: "rt",
+      id_token:      id_token(grant.nonce),
+    }.to_json(response)
   end
 
   private def client_authenticated?(request : HTTP::Request, form : URI::Params) : Bool
     if header = request.headers["Authorization"]?
       @client_auth = "basic"
-      header == "Basic #{Base64.strict_encode("#{CLIENT_ID}:#{CLIENT_SECRET}")}"
-    else
+      id, _, secret = Base64.decode_string(header.lchop("Basic ")).partition(':')
+      URI.decode_www_form(id) == CLIENT_ID && URI.decode_www_form(secret) == CLIENT_SECRET
+    elsif secret = form["client_secret"]?
       @client_auth = "post"
-      form["client_id"]? == CLIENT_ID && form["client_secret"]? == CLIENT_SECRET
+      form["client_id"]? == CLIENT_ID && secret == CLIENT_SECRET
+    else
+      @client_auth = "none"
+      form["client_id"]? == CLIENT_ID
     end
   end
 end
@@ -167,9 +191,8 @@ ensure
   fake.try &.close
 end
 
-# Logs in at *provider* through *fake* and returns the claims.
-def login(fake : FakeProvider, provider : OIDC::Provider, now : Time = Time.utc) : OIDC::Claims
-  state, nonce, verifier = OIDC.random_token, OIDC.random_token, OIDC::PKCE.verifier
-  code = fake.authorize(provider.authorize_uri(state, nonce, verifier))
-  provider.exchange(code, verifier, nonce, now)
+# Logs in at *provider* through *fake*.
+def login(fake : FakeProvider, provider : OIDC::Provider, now : Time = Time.utc) : OIDC::Login
+  request = OIDC::AuthorizationRequest.new
+  provider.callback(fake.authorize(provider.authorize_uri(request)), request, now)
 end

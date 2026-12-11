@@ -14,27 +14,36 @@ describe OIDC::Provider do
   it "logs in with the authorization code flow and PKCE" do
     with_fake do |fake|
       provider = fake.provider
-      state, nonce, verifier = "the-state", "the-nonce", OIDC::PKCE.verifier
-      uri = URI.parse(provider.authorize_uri(state, nonce, verifier))
+      request = OIDC::AuthorizationRequest.new("the-state", "the-nonce")
+      uri = URI.parse(provider.authorize_uri(request))
       uri.path.should eq "/authorize"
       params = uri.query_params
       params["prompt"].should eq "login" # kept from the endpoint
+      params["response_type"].should eq "code"
       params["client_id"].should eq CLIENT_ID
       params["redirect_uri"].should eq REDIRECT_URI
       params["scope"].should eq "openid email profile"
-      params["state"].should eq state
-      params["nonce"].should eq nonce
-      params["code_challenge"].should eq OIDC::PKCE.challenge(verifier)
+      params["state"].should eq "the-state"
+      params["nonce"].should eq "the-nonce"
+      params["code_challenge"].should eq OIDC::PKCE.challenge(request.verifier)
       params["code_challenge_method"].should eq "S256"
 
-      claims = provider.exchange(fake.authorize(uri.to_s), verifier, nonce)
+      login = provider.callback(fake.authorize(uri.to_s), request)
+      claims = login.claims
       claims.issuer.should eq fake.issuer
       claims.subject.should eq "user-1"
       claims.email.should eq "ada@example.com"
       claims.email_verified?.should be_true
       claims.name.should eq "Ada"
       claims.raw["aud"].should eq CLIENT_ID
-      fake.client_auth.should eq "basic"
+      tokens = login.tokens
+      tokens.access_token.should eq "at"
+      tokens.token_type.should eq "Bearer"
+      tokens.refresh_token.should eq "rt"
+      tokens.expires_in.should eq 300
+      tokens.scope.should be_nil
+      provider.verify(tokens.id_token, "the-nonce").subject.should eq "user-1"
+      fake.client_auth.should eq "basic" # with the secret form-urlencoded
       fake.discoveries.should eq 1
       fake.key_fetches.should eq 1
 
@@ -49,6 +58,70 @@ describe OIDC::Provider do
       fake.auth_methods = %w[client_secret_post]
       login(fake, fake.provider)
       fake.client_auth.should eq "post"
+    end
+  end
+
+  it "logs in as a public client, with PKCE alone" do
+    with_fake do |fake|
+      login(fake, fake.provider(secret: nil)).claims.subject.should eq "user-1"
+      fake.client_auth.should eq "none"
+    end
+  end
+
+  it "checks the issuer of the authorization response (RFC 9207)" do
+    with_fake do |fake|
+      fake.iss_parameter = true
+      provider = fake.provider
+      login(fake, provider).claims.subject.should eq "user-1"
+
+      request = OIDC::AuthorizationRequest.new
+      params = fake.authorize(provider.authorize_uri(request))
+      params["iss"] = "https://evil.example.com"
+      expect_raises(OIDC::VerificationError, "wrong issuer") { provider.callback(params, request) }
+      params.delete("iss")
+      expect_raises(OIDC::VerificationError, "no issuer") { provider.callback(params, request) }
+    end
+  end
+
+  it "refuses a callback with a wrong state or without a code" do
+    with_fake do |fake|
+      provider = fake.provider
+      request = OIDC::AuthorizationRequest.new
+      params = fake.authorize(provider.authorize_uri(request))
+      expect_raises(OIDC::VerificationError, "wrong state") do
+        provider.callback(params, OIDC::AuthorizationRequest.new)
+      end
+      params.delete("state")
+      expect_raises(OIDC::VerificationError, "wrong state") { provider.callback(params, request) }
+      expect_raises(OIDC::VerificationError, "no code") do
+        provider.callback(URI::Params{"state" => request.state}, request)
+      end
+    end
+  end
+
+  it "raises an AuthorizationError for an error response" do
+    with_fake do |fake|
+      request = OIDC::AuthorizationRequest.new
+      params = URI::Params{"state" => request.state, "error" => "access_denied", "error_description" => "declined"}
+      error = expect_raises(OIDC::AuthorizationError, "access_denied: declined") do
+        fake.provider.callback(params, request)
+      end
+      error.error.should eq "access_denied"
+      error.description.should eq "declined"
+      # the state is checked first: an error can't be forged without it
+      params["state"] = "other"
+      expect_raises(OIDC::VerificationError, "wrong state") { fake.provider.callback(params, request) }
+    end
+  end
+
+  it "checks the token type and reads expires_in leniently" do
+    with_fake do |fake|
+      fake.token_type = "bearer"
+      fake.expires_in = JSON::Any.new("3600")
+      login(fake, fake.provider).tokens.expires_in.should eq 3600
+
+      fake.token_type = "mac"
+      expect_raises(OIDC::ProviderError, "token type mac") { login(fake, fake.provider) }
     end
   end
 
@@ -72,6 +145,21 @@ describe OIDC::Provider do
       expect_raises(OIDC::VerificationError, "no key") { verify(fake, provider, now: now + 59.seconds) }
       fake.key_fetches.should eq 1
       verify(fake, provider, now: now + 1.minute).subject.should eq "user-1"
+      fake.key_fetches.should eq 2
+    end
+  end
+
+  it "fetches the key set again once it is an hour old, so a withdrawn key isn't trusted" do
+    with_fake do |fake|
+      provider = fake.provider
+      now = Time.utc
+      fake.claims = ->(claims : Hash(String, JSON::Any)) { claims["exp"] = JSON::Any.new((now + 2.hours).to_unix); nil }
+      verify(fake, provider, now: now)
+      verify(fake, provider, now: now + 59.minutes)
+      fake.key_fetches.should eq 1
+
+      fake.keys = [RSA2] # RSA1 withdrawn
+      expect_raises(OIDC::VerificationError, "no key") { verify(fake, provider, now: now + 1.hour) }
       fake.key_fetches.should eq 2
     end
   end
@@ -149,6 +237,13 @@ describe OIDC::Provider do
     end
   end
 
+  it "refuses critical header parameters" do
+    with_fake do |fake|
+      fake.sign = ->(claims : Hash(String, JSON::Any)) { JWT.encode(claims, RSA1.pem, :rs256, kid: RSA1.kid, crit: ["exp"]) }
+      expect_raises(OIDC::VerificationError, "critical") { verify(fake, fake.provider) }
+    end
+  end
+
   it "refuses a forged signature and malformed tokens" do
     with_fake do |fake|
       provider = fake.provider
@@ -157,29 +252,32 @@ describe OIDC::Provider do
       expect_raises(OIDC::VerificationError, "Signature verification failed") do
         provider.verify("#{header}.#{payload}.#{other}", "n")
       end
-      expect_raises(OIDC::VerificationError, "not a signed JWT") { provider.verify("a.b", "n") }
-      expect_raises(OIDC::VerificationError, "malformed header") { provider.verify("!!.b.c", "n") }
+      expect_raises(OIDC::VerificationError, "segments") { provider.verify("a.b", "n") }
+      expect_raises(OIDC::VerificationError, "Base64") { provider.verify("!!.b.c", "n") }
     end
   end
 
   it "refuses a wrong PKCE verifier or a used code" do
     with_fake do |fake|
       provider = fake.provider
-      nonce, verifier = "n", OIDC::PKCE.verifier
-      code = fake.authorize(provider.authorize_uri("s", nonce, verifier))
-      expect_raises(OIDC::VerificationError, "invalid_grant") { provider.exchange(code, OIDC::PKCE.verifier, nonce) }
-      expect_raises(OIDC::VerificationError, "invalid_grant") { provider.exchange(code, verifier, nonce) }
+      request = OIDC::AuthorizationRequest.new
+      code = fake.authorize(provider.authorize_uri(request))["code"]
+      expect_raises(OIDC::VerificationError, "invalid_grant: the code is invalid") do
+        provider.exchange(code, OIDC::PKCE.verifier, request.nonce)
+      end
+      expect_raises(OIDC::VerificationError, "invalid_grant") { provider.exchange(code, request.verifier, request.nonce) }
     end
   end
 
   it "raises a ProviderError when the token endpoint fails" do
     with_fake do |fake|
       provider = fake.provider
-      code = fake.authorize(provider.authorize_uri("s", "n", "v"))
+      request = OIDC::AuthorizationRequest.new
+      code = fake.authorize(provider.authorize_uri(request))["code"]
       fake.token_status = :internal_server_error
-      expect_raises(OIDC::ProviderError, "answered 500") { provider.exchange(code, "v", "n") }
+      expect_raises(OIDC::ProviderError, "answered 500") { provider.exchange(code, request.verifier, request.nonce) }
       fake.token_status = :ok # no body
-      expect_raises(OIDC::ProviderError, "malformed") { provider.exchange(code, "v", "n") }
+      expect_raises(OIDC::ProviderError, "malformed") { provider.exchange(code, request.verifier, request.nonce) }
     end
   end
 
@@ -193,17 +291,52 @@ describe OIDC::Provider do
     end
   end
 
+  it "needs https, except on loopback hosts" do
+    expect_raises(ArgumentError, "https") { OIDC::Provider.new("http://login.example.com", "c", nil, "https://b.example") }
+    expect_raises(ArgumentError, "https") { OIDC::Provider.new("login.example.com", "c", nil, "https://b.example") }
+    OIDC::Provider.new("http://localhost:8080/realms/x", "c", nil, "https://b.example")
+    OIDC::Provider.new("http://[::1]:8080", "c", nil, "https://b.example")
+    with_fake do |fake|
+      fake.endpoint_base = "http://login.example.com"
+      expect_raises(OIDC::DiscoveryError, "without https") { fake.provider.discover }
+    end
+  end
+
+  it "needs PKCE with S256, if the provider names its methods" do
+    with_fake do |fake|
+      fake.challenge_methods = %w[plain]
+      expect_raises(OIDC::DiscoveryError, "S256") { fake.provider.discover }
+      fake.challenge_methods = nil
+      login(fake, fake.provider).claims.subject.should eq "user-1"
+    end
+  end
+
   it "discovers lazily and tries again after a failure" do
     fake = FakeProvider.new
     issuer = fake.issuer
     fake.close
     provider = OIDC::Provider.new(issuer, CLIENT_ID, CLIENT_SECRET, REDIRECT_URI)
-    expect_raises(OIDC::DiscoveryError, "can't be reached") { provider.authorize_uri("s", "n", "v") }
+    expect_raises(OIDC::DiscoveryError, "can't be reached") { provider.authorize_uri(OIDC::AuthorizationRequest.new) }
     expect_raises(OIDC::ProviderError) { provider.discover }
   end
 
   it "needs the openid scope" do
     expect_raises(ArgumentError, "openid") { OIDC::Provider.new("https://a.example", "c", "s", "https://b.example", "email") }
+  end
+
+  it "keeps the client secret out of inspect" do
+    provider = OIDC::Provider.new("https://a.example", "c", CLIENT_SECRET, "https://b.example")
+    provider.inspect.should_not contain CLIENT_SECRET
+    provider.pretty_inspect.should_not contain CLIENT_SECRET
+  end
+end
+
+describe OIDC::AuthorizationRequest do
+  it "is random and survives JSON" do
+    request = OIDC::AuthorizationRequest.new
+    {request.state, request.nonce, request.verifier}.to_set.size.should eq 3
+    request.verifier.size.should eq 43
+    OIDC::AuthorizationRequest.from_json(request.to_json).should eq request
   end
 end
 

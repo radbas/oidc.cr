@@ -4,18 +4,17 @@
 # provider = Radbas::OIDC::Provider.new("https://login.example.com", "client", "secret",
 #   "https://app.example.com/auth/oidc/callback")
 #
-# # start the login: keep state, nonce and verifier until the callback
-# state, nonce, verifier = Radbas::OIDC.random_token, Radbas::OIDC.random_token, Radbas::OIDC::PKCE.verifier
-# redirect_to provider.authorize_uri(state, nonce, verifier)
+# # start the login: keep the request until the callback
+# request = Radbas::OIDC::AuthorizationRequest.new
+# redirect_to provider.authorize_uri(request)
 #
-# # the callback: compare `state`, then exchange the code
-# claims = provider.exchange(code, verifier, nonce)
-# claims.subject # => "248289761001"
+# # the callback: check the response and exchange the code
+# login = provider.callback(query_params, request)
+# login.claims.subject # => "248289761001"
 # ```
 #
 # Discovery is lazy, on first use, and then cached, so an application starts while the provider
-# is down. The key set is cached too, and fetched again when a token names an unknown key (key
-# rotation), at most once per `KEYS_REFRESH`. A `Provider` can be shared between fibers.
+# is down. The key set is cached too (see `KeySet`). A `Provider` can be shared between fibers.
 class Radbas::OIDC::Provider
   DEFAULT_SCOPES = "openid email profile"
 
@@ -27,19 +26,29 @@ class Radbas::OIDC::Provider
   # Clock skew allowed for `exp`, `iat` and `nbf`.
   LEEWAY = 60.seconds
 
-  # The key set is fetched again for an unknown key at most this often.
-  KEYS_REFRESH = 1.minute
-
   CONNECT_TIMEOUT = 5.seconds
   READ_TIMEOUT    = 10.seconds
 
-  private CURVES = {"ES256" => "P-256", "ES384" => "P-384"}
+  # Hosts that may be reached over plain http, for development.
+  private LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 
-  # The token endpoint's answer, as far as it matters here.
-  private struct TokenResponse
+  # An OAuth 2.0 error response (RFC 6749, section 5.2).
+  private struct ErrorResponse
     include JSON::Serializable
 
-    getter id_token : String
+    getter error : String
+    getter error_description : String?
+
+    def self.parse?(body : String) : self?
+      from_json(body)
+    rescue JSON::ParseException
+      nil
+    end
+
+    def to_s(io : IO) : Nil
+      io << @error
+      @error_description.try { |description| io << ": " << description }
+    end
   end
 
   getter issuer : String
@@ -49,72 +58,101 @@ class Radbas::OIDC::Provider
   getter scopes : String
 
   @metadata : Metadata?
-  @keys : Array(JWT::JWKS::JWK)?
-  @keys_fetched_at : Time?
   @metadata_mutex = Mutex.new
-  @keys_mutex = Mutex.new
+  @keys = KeySet.new
 
-  # *issuer* must be exactly the `iss` of the provider's tokens. *scopes* must include `openid`.
-  def initialize(@issuer : String, @client_id : String, @client_secret : String, @redirect_uri : String,
+  # *issuer* must be exactly the `iss` of the provider's tokens, with https (http only on a
+  # loopback host). Without *client_secret*, the client is public and proves itself with PKCE
+  # alone. *scopes* must include `openid`.
+  def initialize(@issuer : String, @client_id : String, @client_secret : String?, @redirect_uri : String,
                  @scopes : String = DEFAULT_SCOPES)
     raise ArgumentError.new("scopes must include openid") unless @scopes.split.includes?("openid")
+    raise ArgumentError.new("the issuer must use https: #{@issuer}") unless secure?(@issuer)
   end
 
-  # The provider's discovery document, fetched on first use. Its `issuer` must equal `#issuer`
-  # exactly. Raises `DiscoveryError`; a failed discovery is tried again on the next call.
+  # Without the client secret.
+  def inspect(io : IO) : Nil
+    io << "#<" << self.class << " issuer=" << @issuer.inspect << " client_id=" << @client_id.inspect << '>'
+  end
+
+  # :ditto:
+  def pretty_print(pp) : Nil
+    pp.text(inspect)
+  end
+
+  # The provider's discovery document, fetched on first use. Raises `DiscoveryError`; a failed
+  # discovery is tried again on the next call.
   def discover : Metadata
     @metadata_mutex.synchronize { @metadata ||= fetch_metadata }
   end
 
-  # Where to send the user to log in: the authorization endpoint with *state*, *nonce* and the
-  # `S256` challenge of the PKCE *verifier*.
-  def authorize_uri(state : String, nonce : String, verifier : String) : String
-    oauth_client(discover).get_authorize_uri(@scopes, state) do |form|
-      form.add("nonce", nonce)
-      form.add("code_challenge", PKCE.challenge(verifier))
-      form.add("code_challenge_method", "S256")
-    end
+  # Where to send the user to log in: the authorization endpoint with the `state`, `nonce` and
+  # `S256` challenge of *request*.
+  def authorize_uri(request : AuthorizationRequest) : String
+    uri = URI.parse(discover.authorization_endpoint)
+    params = uri.query_params # the endpoint's own query is kept (RFC 6749, section 3.1)
+    params["response_type"] = "code"
+    params["client_id"] = @client_id
+    params["redirect_uri"] = @redirect_uri
+    params["scope"] = @scopes
+    params["state"] = request.state
+    params["nonce"] = request.nonce
+    params["code_challenge"] = PKCE.challenge(request.verifier)
+    params["code_challenge_method"] = "S256"
+    uri.query_params = params
+    uri.to_s
   end
 
-  # Exchanges the authorization *code* for tokens and returns the verified claims of the ID token.
+  # Handles the redirect back from the provider: *params* is the query of the request to
+  # `#redirect_uri`, *request* the one given to `#authorize_uri`. Checks that the response comes
+  # from this provider (RFC 9207) and belongs to *request* (`state`), then exchanges the code.
+  #
+  # Raises `AuthorizationError` if the provider answered with an error, e.g. `access_denied`,
+  # `VerificationError` if the response doesn't fit, and what `#exchange` raises.
+  def callback(params : URI::Params, request : AuthorizationRequest, now : Time = Time.utc) : Login
+    check_response_issuer(params["iss"]?)
+    unless Crypto::Subtle.constant_time_compare(params["state"]? || "", request.state)
+      invalid_callback("wrong state")
+    end
+    if error = params["error"]?
+      raise AuthorizationError.new(error, params["error_description"]?)
+    end
+    code = params["code"]? || invalid_callback("no code")
+    exchange(code, request.verifier, request.nonce, now)
+  end
+
+  # Exchanges the authorization *code* for tokens and verifies the ID token. `#callback` calls it;
+  # call it directly only if you check the authorization response yourself.
   #
   # Raises `VerificationError` if the provider refuses the code (`invalid_grant`, e.g. for a
   # wrong *verifier*) or the ID token fails verification, `ProviderError` if the provider can't be
   # reached or answers badly.
-  def exchange(code : String, verifier : String, nonce : String, now : Time = Time.utc) : Claims
-    metadata = discover
-    response = with_client(metadata.token_endpoint) do |http_client|
-      oauth = oauth_client(metadata)
-      oauth.http_client = http_client
-      oauth.make_token_request do |form, _|
-        form.add("grant_type", "authorization_code")
-        form.add("code", code)
-        form.add("redirect_uri", @redirect_uri)
-        form.add("code_verifier", verifier)
-      end
-    end
+  def exchange(code : String, verifier : String, nonce : String, now : Time = Time.utc) : Login
+    response = token_request(URI::Params{
+      "grant_type"    => "authorization_code",
+      "code"          => code,
+      "redirect_uri"  => @redirect_uri,
+      "code_verifier" => verifier,
+    })
     unless response.success?
-      error = oauth_error(response.body)
-      if response.status.bad_request? && error == "invalid_grant"
+      error = ErrorResponse.parse?(response.body)
+      if response.status.bad_request? && error.try(&.error) == "invalid_grant"
         raise VerificationError.new("the provider refused the code: #{error}")
       end
       raise ProviderError.new("the token endpoint answered #{response.status_code} #{error}".rstrip)
     end
-    id_token = parse("the token response") { TokenResponse.from_json(response.body).id_token }
-    verify(id_token, nonce, now)
+    tokens = parse("the token response") { Tokens.from_json(response.body) }
+    unless tokens.token_type.compare("Bearer", case_insensitive: true) == 0
+      raise ProviderError.new("the token response has the token type #{tokens.token_type}, expected Bearer")
+    end
+    Login.new(verify(tokens.id_token, nonce, now), tokens)
   end
 
   # Verifies the signature and the claims of *id_token* (OpenID Connect Core 1.0, 3.1.3.7) and
   # returns its claims. *nonce* is the one sent in the authorization request.
   def verify(id_token : String, nonce : String, now : Time = Time.utc) : Claims
     metadata = discover
-    header = header(id_token)
-    alg = header["alg"]?.try(&.as_s?)
-    unless alg && ALGORITHMS.includes?(alg) && metadata.id_token_signing_alg_values_supported.includes?(alg)
-      invalid("algorithm #{alg.inspect} is not accepted")
-    end
-    jwk = key(metadata, header["kid"]?.try(&.as_s?), alg, now)
-    payload = decode(id_token, jwk, alg)
+    payload = decode(id_token, metadata, now)
     check(payload, nonce, now)
     Claims.new(payload)
   end
@@ -129,49 +167,64 @@ class Radbas::OIDC::Provider
     unless metadata.issuer == @issuer
       raise DiscoveryError.new("discovery names the issuer #{metadata.issuer}, expected #{@issuer}")
     end
+    {metadata.authorization_endpoint, metadata.token_endpoint, metadata.jwks_uri}.each do |endpoint|
+      raise DiscoveryError.new("discovery names an endpoint without https: #{endpoint}") unless secure?(endpoint)
+    end
+    if (methods = metadata.code_challenge_methods_supported) && !methods.includes?("S256")
+      raise DiscoveryError.new("the provider doesn't support PKCE with S256")
+    end
     metadata
   end
 
-  # The key for *kid* and *alg*. Fetches the key set on first use, and again for an unknown key
-  # if the last fetch is at least `KEYS_REFRESH` ago.
-  private def key(metadata : Metadata, kid : String?, alg : String, now : Time) : JWT::JWKS::JWK
-    @keys_mutex.synchronize do
-      keys, fetched_at = @keys, @keys_fetched_at
-      if keys.nil? || fetched_at.nil? || (find_key(keys, kid, alg).nil? && now - fetched_at >= KEYS_REFRESH)
-        keys = get(metadata.jwks_uri, JWT::JWKS::JWKSet).keys
-        @keys, @keys_fetched_at = keys, now
-      end
-      find_key(keys, kid, alg) || invalid("no key #{kid.inspect} for #{alg} in the key set")
+  # RFC 9207: if the authorization response names an issuer, it must be this provider. It must
+  # name one if the provider says it does.
+  private def check_response_issuer(iss : String?) : Nil
+    if iss
+      invalid_callback("wrong issuer") unless iss == @issuer
+    elsif discover.authorization_response_iss_parameter_supported?
+      invalid_callback("no issuer")
     end
   end
 
-  # The signing key with *kid* whose type fits *alg*. Without *kid*, the only key that fits.
-  private def find_key(keys : Array(JWT::JWKS::JWK), kid : String?, alg : String) : JWT::JWKS::JWK?
-    candidates = keys.select { |jwk| fits?(jwk, alg) }
-    return candidates.find(&.kid.==(kid)) if kid
-    candidates.first if candidates.size == 1
-  end
-
-  private def fits?(jwk : JWT::JWKS::JWK, alg : String) : Bool
-    return false if jwk.alg.try(&.!=(alg)) || jwk.use.try(&.!=("sig"))
-    if alg.starts_with?("RS")
-      jwk.kty == "RSA"
+  # POSTs *form* to the token endpoint, authenticated as the client: with `client_secret_basic`,
+  # `client_secret_post` if that is all the provider offers, or as a public client with `none`.
+  private def token_request(form : URI::Params) : HTTP::Client::Response
+    metadata = discover
+    headers = HTTP::Headers{"Accept" => "application/json"}
+    if (secret = @client_secret) && !basic_auth_unsupported?(metadata)
+      # RFC 6749, section 2.3.1: both parts are form-urlencoded first
+      credentials = "#{URI.encode_www_form(@client_id)}:#{URI.encode_www_form(secret)}"
+      headers["Authorization"] = "Basic #{Base64.strict_encode(credentials)}"
     else
-      jwk.kty == "EC" && jwk.crv == CURVES[alg]?
+      form["client_id"] = @client_id
+      secret.try { |value| form["client_secret"] = value }
+    end
+    with_client(metadata.token_endpoint) do |client, uri|
+      client.post(uri.request_target, headers: headers, form: form.to_s)
     end
   end
 
-  private def header(id_token : String) : Hash(String, JSON::Any)
-    parts = id_token.split('.')
-    invalid("not a signed JWT") unless parts.size == 3
-    JSON.parse(Base64.decode_string(parts[0])).as_h
-  rescue ex : Base64::Error | JSON::ParseException | TypeCastError
-    raise VerificationError.new("ID token: malformed header", cause: ex)
+  private def basic_auth_unsupported?(metadata : Metadata) : Bool
+    methods = metadata.token_endpoint_auth_methods_supported
+    !methods.includes?("client_secret_basic") && methods.includes?("client_secret_post")
   end
 
-  # The payload of *id_token*, if its signature is valid. The claims are checked by `#check`.
-  private def decode(id_token : String, jwk : JWT::JWKS::JWK, alg : String) : JSON::Any
-    JWT.decode(id_token, jwk.to_pem, JWT::Algorithm.parse(alg), verify: true, validate: false)[0]
+  # The payload of *id_token*, if it is signed by a key of the provider with an accepted
+  # algorithm. The claims are checked by `#check`.
+  private def decode(id_token : String, metadata : Metadata, now : Time) : JSON::Any
+    payload, _ = JWT.decode(id_token, verify: true, validate: false) do |header|
+      alg = header["alg"]?.try(&.as_s?)
+      unless alg && ALGORITHMS.includes?(alg) && metadata.id_token_signing_alg_values_supported.includes?(alg)
+        invalid("algorithm #{alg.inspect} is not accepted")
+      end
+      # RFC 7515, section 4.1.11: no extension is understood here
+      invalid("critical header parameters are not supported") if header.has_key?("crit")
+      key = @keys.key(header["kid"]?.try(&.as_s?), alg, now) do
+        get(metadata.jwks_uri, JWT::JWKS::JWKSet).keys
+      end
+      key.to_pem
+    end
+    payload
   rescue ex : JWT::Error | OpenSSL::Error | Base64::Error | JSON::ParseException | TypeCastError
     raise VerificationError.new("ID token: #{ex.message}", cause: ex)
   end
@@ -184,7 +237,9 @@ class Radbas::OIDC::Provider
     invalid("wrong nonce") unless Crypto::Subtle.constant_time_compare(token_nonce, nonce)
   end
 
-  # Who issued the token, about whom, and for whom.
+  # Who issued the token, about whom, and for whom. Other audiences are trusted only if the client
+  # is the authorized party (`azp`), and an `azp` must be the client. This is stricter than OpenID
+  # Connect Core 1.0 with errata set 2, which leaves `azp` to extensions.
   private def check_parties(claims : Hash(String, JSON::Any)) : Nil
     invalid("wrong issuer") unless claims["iss"]?.try(&.as_s?) == @issuer
     invalid("no subject") unless claims["sub"]?.try(&.as_s?).presence
@@ -226,40 +281,35 @@ class Radbas::OIDC::Provider
     raise VerificationError.new("ID token: #{message}")
   end
 
-  private def oauth_client(metadata : Metadata) : OAuth2::Client
-    methods = metadata.token_endpoint_auth_methods_supported
-    scheme = if !methods.includes?("client_secret_basic") && methods.includes?("client_secret_post")
-               OAuth2::AuthScheme::RequestBody
-             else
-               OAuth2::AuthScheme::HTTPBasic
-             end
-    OAuth2::Client.new(URI.parse(metadata.token_endpoint).host || "", @client_id, @client_secret,
-      authorize_uri: metadata.authorization_endpoint, token_uri: metadata.token_endpoint,
-      redirect_uri: @redirect_uri, auth_scheme: scheme)
+  private def invalid_callback(message : String) : NoReturn
+    raise VerificationError.new("callback: #{message}")
   end
 
-  # The `error` of an OAuth 2.0 error response, if *body* is one.
-  private def oauth_error(body : String) : String?
-    OAuth2::ErrorResponse.from_json(body).error
-  rescue JSON::ParseException
-    nil
+  # Whether *url* uses https, or http on a loopback host.
+  private def secure?(url : String) : Bool
+    uri = URI.parse(url)
+    return false unless uri.host.presence
+    uri.scheme == "https" || (uri.scheme == "http" && LOOPBACK.includes?(uri.hostname))
+  rescue URI::Error
+    false
   end
 
   private def get(url : String, type : T.class) : T forall T
-    response = with_client(url) do |client|
-      client.get(URI.parse(url).request_target, headers: HTTP::Headers{"Accept" => "application/json"})
+    response = with_client(url) do |client, uri|
+      client.get(uri.request_target, headers: HTTP::Headers{"Accept" => "application/json"})
     end
     raise ProviderError.new("#{url} answered #{response.status_code}") unless response.success?
     parse(url) { T.from_json(response.body) }
   end
 
-  # Yields a client for the host of *url*, with timeouts, and closes it.
+  # Yields a client for *url*, with timeouts, and the parsed *url*, and closes the client.
   private def with_client(url : String, &)
-    client = HTTP::Client.new(URI.parse(url))
+    uri = URI.parse(url)
+    client = HTTP::Client.new(uri)
     client.connect_timeout = CONNECT_TIMEOUT
     client.read_timeout = READ_TIMEOUT
     begin
-      yield client
+      yield client, uri
     ensure
       client.close
     end

@@ -3,7 +3,6 @@ require "crypto/subtle"
 require "digest/sha256"
 require "http/client"
 require "json"
-require "oauth2"
 require "jwt"
 require "jwt/jwks/jwk"
 
