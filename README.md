@@ -98,6 +98,8 @@ bin/ameba
 
 The specs run a fake provider on `127.0.0.1`. Their test keys are in `spec/fixtures`.
 
+[conformance/](conformance/README.md) has a relying party for the OpenID Foundation's conformance suite (the Basic and Config RP plans).
+
 ## Contributing
 
 1. Fork it (<https://github.com/radbas/oidc.cr/fork>)
