@@ -1,5 +1,5 @@
-# The part of a provider's discovery document (OpenID Connect Discovery 1.0, section 3) that the
-# authorization code flow needs.
+# The part of a provider's discovery document (OpenID Connect Discovery 1.0, section 3, and
+# RFC 8414, section 2) that the authorization code flow needs.
 struct Radbas::OIDC::Metadata
   include JSON::Serializable
 
@@ -11,4 +11,8 @@ struct Radbas::OIDC::Metadata
   getter id_token_signing_alg_values_supported : Array(String) = ["RS256"]
   # Without it, the specification's default applies: `client_secret_basic`.
   getter token_endpoint_auth_methods_supported : Array(String) = ["client_secret_basic"]
+  # The PKCE methods, if the provider names them (RFC 8414). Must include `S256` then.
+  getter code_challenge_methods_supported : Array(String)?
+  # Whether the authorization response carries `iss` (RFC 9207).
+  getter? authorization_response_iss_parameter_supported : Bool = false
 end
