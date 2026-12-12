@@ -27,6 +27,9 @@ class Radbas::OIDC::Provider
   # Clock skew allowed for `exp`, `iat` and `nbf`.
   LEEWAY = 60.seconds
 
+  # The authorization request parameters that `#authorize_uri` sets itself.
+  RESERVED_PARAMETERS = %w[response_type client_id redirect_uri scope state nonce code_challenge code_challenge_method]
+
   CONNECT_TIMEOUT = 5.seconds
   READ_TIMEOUT    = 10.seconds
 
@@ -94,9 +97,17 @@ class Radbas::OIDC::Provider
 
   # Where to send the user to log in: the authorization endpoint with the `state`, `nonce` and
   # `S256` challenge of *request*.
-  def authorize_uri(request : AuthorizationRequest) : String
+  #
+  # *extra* adds further parameters, e.g. `prompt`, `login_hint` or a provider's own, such as
+  # Cognito's `identity_provider`. They can't replace the parameters of the flow itself
+  # (`RESERVED_PARAMETERS`), which raises `ArgumentError`.
+  def authorize_uri(request : AuthorizationRequest, extra : Hash(String, String)? = nil) : String
     uri = URI.parse(discover.authorization_endpoint)
     params = uri.query_params # the endpoint's own query is kept (RFC 6749, section 3.1)
+    extra.try &.each do |name, value|
+      raise ArgumentError.new("#{name} is set by the authorization request") if RESERVED_PARAMETERS.includes?(name)
+      params[name] = value
+    end
     params["response_type"] = "code"
     params["client_id"] = @client_id
     params["redirect_uri"] = @redirect_uri

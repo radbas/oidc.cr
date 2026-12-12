@@ -37,6 +37,8 @@ provider = Radbas::OIDC::Provider.new(
 request = Radbas::OIDC::AuthorizationRequest.new
 cookies["oidc"] = request.to_json
 redirect_to provider.authorize_uri(request)
+# Further parameters are optional, e.g. to skip AWS Cognito's login page:
+# provider.authorize_uri(request, {"identity_provider" => "Google", "lang" => "de"})
 
 # 2. The callback: pass its query and the kept request. This checks `iss` and `state`, raises for an
 #    error response, exchanges the code and verifies the ID token.

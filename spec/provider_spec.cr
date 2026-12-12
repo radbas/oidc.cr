@@ -53,6 +53,24 @@ describe OIDC::Provider do
     end
   end
 
+  it "adds extra parameters to the authorization request, but not the flow's own" do
+    with_fake do |fake|
+      provider = fake.provider
+      request = OIDC::AuthorizationRequest.new("the-state", "the-nonce")
+      uri = provider.authorize_uri(request, {"identity_provider" => "Google", "prompt" => "none"})
+      params = URI.parse(uri).query_params
+      params["identity_provider"].should eq "Google"
+      params["prompt"].should eq "none" # replaces the endpoint's own
+      params["state"].should eq "the-state"
+
+      OIDC::Provider::RESERVED_PARAMETERS.each do |name|
+        expect_raises(ArgumentError, "#{name} is set by the authorization request") do
+          provider.authorize_uri(request, {name => "x"})
+        end
+      end
+    end
+  end
+
   it "authenticates with client_secret_post if that is all the provider offers" do
     with_fake do |fake|
       fake.auth_methods = %w[client_secret_post]
