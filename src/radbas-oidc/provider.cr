@@ -65,8 +65,13 @@ class Radbas::OIDC::Provider
   # *issuer* must be exactly the `iss` of the provider's tokens, with https (http only on a
   # loopback host). Without *client_secret*, the client is public and proves itself with PKCE
   # alone. *scopes* must include `openid`.
-  def initialize(@issuer : String, @client_id : String, @client_secret : String?, @redirect_uri : String,
-                 @scopes : String = DEFAULT_SCOPES)
+  def initialize(
+    @issuer : String,
+    @client_id : String,
+    @client_secret : String?,
+    @redirect_uri : String,
+    @scopes : String = DEFAULT_SCOPES,
+  )
     raise ArgumentError.new("scopes must include openid") unless @scopes.split.includes?("openid")
     raise ArgumentError.new("the issuer must use https: #{@issuer}") unless secure?(@issuer)
   end

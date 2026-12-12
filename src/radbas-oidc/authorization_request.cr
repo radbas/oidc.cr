@@ -10,7 +10,10 @@ struct Radbas::OIDC::AuthorizationRequest
   getter nonce : String
   getter verifier : String
 
-  def initialize(@state : String = OIDC.random_token, @nonce : String = OIDC.random_token,
-                 @verifier : String = PKCE.verifier)
+  def initialize(
+    @state : String = OIDC.random_token,
+    @nonce : String = OIDC.random_token,
+    @verifier : String = PKCE.verifier,
+  )
   end
 end
