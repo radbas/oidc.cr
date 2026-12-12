@@ -53,7 +53,7 @@ Checked against the suite's source (`net.openid.conformance.openid.client`). The
 - **Unusable keys:** every module but the two `kid-absent` ones also publishes five keys the client must ignore, such as an unknown key type or an unknown `alg`. The library skips them.
 - **The ID tokens** are signed with RS256 unless the client configuration sets `id_token_signed_response_alg`.
 - **`oidcc-client-test-discovery-issuer-mismatch`** fails if an authorization request arrives. The start page reports a `DiscoveryError` instead.
-- **`oidcc-client-test-signing-key-rotation`** needs two logins. Every authorization request after the first serves new keys, and the module finishes after a second key set request and a second UserInfo request. The library fetches the key set again for an unknown key at most once a minute. So **wait a minute after the first login**: a second login sooner is refused with "no key". The module keeps waiting, though, so another login a minute later still finishes it.
+- **`oidcc-client-test-signing-key-rotation`** needs two logins. Every authorization request after the first serves new keys, and the module finishes after a second key set request and a second UserInfo request. The library fetches the key set again for an unknown key at most once every 10 seconds. So wait 10 seconds after the first login: a second login sooner is refused with "no key". The module keeps waiting, though, so another login after that still finishes it.
 
 A plan passes when no module ends FAILED or INTERRUPTED.
 

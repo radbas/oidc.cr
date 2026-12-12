@@ -182,7 +182,7 @@ describe OIDC::Provider do
     end
   end
 
-  it "fetches the key set again for a rotated key, at most once a minute" do
+  it "fetches the key set again for a rotated key, at most once per refresh interval" do
     with_fake do |fake|
       provider = fake.provider
       now = Time.utc
@@ -190,9 +190,9 @@ describe OIDC::Provider do
       fake.keys = [RSA2]
       fake.signing_key = RSA2
 
-      expect_raises(OIDC::VerificationError, "no key") { verify(fake, provider, now: now + 59.seconds) }
+      expect_raises(OIDC::VerificationError, "no key") { verify(fake, provider, now: now + 9.seconds) }
       fake.key_fetches.should eq 1
-      verify(fake, provider, now: now + 1.minute).subject.should eq "user-1"
+      verify(fake, provider, now: now + 10.seconds).subject.should eq "user-1"
       fake.key_fetches.should eq 2
     end
   end

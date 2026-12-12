@@ -67,7 +67,7 @@ info.raw     # => every claim, as JSON::Any
 
 - **Discovery** (`<issuer>/.well-known/openid-configuration`) happens on first use and is cached, so your application starts while the provider is down. A failed discovery is tried again on the next call. The `issuer` in the document must equal the configured one exactly, trailing slash included. If the provider lists `code_challenge_methods_supported`, the list must include `S256`.
 - **HTTPS** is required for the issuer and every endpoint. Plain http is allowed only on `localhost`, `127.0.0.1` and `[::1]`, for development.
-- **Keys** come from the provider's `jwks_uri` and are cached for at most an hour, so a key the provider withdraws stops being trusted. A token that names an unknown key fetches the key set again (key rotation), at most once per minute.
+- **Keys** come from the provider's `jwks_uri` and are cached for at most an hour, so a key the provider withdraws stops being trusted. A token that names an unknown key fetches the key set again (key rotation), at most once every 10 seconds.
 - **The callback** is checked before the code is exchanged:
   - `iss` must be the issuer if present, and is required if the provider says it sends it (RFC 9207, against mix-up attacks).
   - `state` must match the request's, compared in constant time.

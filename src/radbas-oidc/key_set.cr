@@ -3,7 +3,7 @@
 # once it is older than `MAX_AGE`, so a withdrawn key isn't trusted for long, and again when a
 # token names an unknown key (key rotation), at most once per `REFRESH`.
 class Radbas::OIDC::KeySet
-  REFRESH = 1.minute
+  REFRESH = 10.seconds
   MAX_AGE = 1.hour
 
   private CURVES = {"ES256" => "P-256", "ES384" => "P-384"}
