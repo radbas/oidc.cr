@@ -58,8 +58,7 @@ module Conformance
     uri = provider.authorize_uri(request)
     @@mutex.synchronize { @@pending[request.state] = Pending.new(test, request) }
     log(test, "authorization request: #{uri}")
-    # a String would be escaped again
-    context.response.redirect(URI.parse(uri))
+    context.response.redirect(uri)
   rescue ex : Radbas::OIDC::Error
     log(test || "unknown", "start failed: #{describe(ex)}")
     respond(context, :bad_gateway, "start failed: #{describe(ex)}")

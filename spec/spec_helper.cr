@@ -70,8 +70,19 @@ class FakeProvider
   getter key_fetches = 0
   # How the client authenticated at the token endpoint: `basic`, `post` or `none`.
   getter client_auth : String?
+  # Whether a refresh answers with a new ID token, and with a new refresh token (rotation).
+  property? refresh_id_token = true
+  property? rotate_refresh_token = false
+  # Added to every successful token response, replacing its own: e.g. parameters the client must ignore.
+  property token_fields = {} of String => JSON::Any
+  # The end session endpoint named in discovery, none by default.
+  property end_session_url : String?
+  # The form of the last token request.
+  getter token_form : URI::Params?
 
   @grants = {} of String => Grant
+  @refresh_tokens = Set(String).new
+  @rotations = 0
 
   def initialize
     @server = HTTP::Server.new { |context| handle(context) }
@@ -90,8 +101,8 @@ class FakeProvider
   end
 
   # The login page: checks the authorization request and returns the query of the callback.
-  def authorize(uri : String) : URI::Params
-    params = URI.parse(uri).query_params
+  def authorize(uri : URI) : URI::Params
+    params = uri.query_params
     raise "wrong client" unless params["client_id"] == CLIENT_ID && params["response_type"] == "code"
     raise "no S256" unless params["code_challenge_method"] == "S256"
     code = OIDC.random_token
@@ -101,19 +112,19 @@ class FakeProvider
     callback
   end
 
-  # A signed ID token with *nonce* and the default claims, changed by `#claims`.
-  def id_token(nonce : String, now : Time = Time.utc) : String
+  # A signed ID token with *nonce*, if any, and the default claims, changed by `#claims`.
+  def id_token(nonce : String?, now : Time = Time.utc) : String
     claims = {
       "iss"            => JSON::Any.new(@issuer),
       "sub"            => JSON::Any.new("user-1"),
       "aud"            => JSON::Any.new(CLIENT_ID),
       "exp"            => JSON::Any.new((now + 5.minutes).to_unix),
       "iat"            => JSON::Any.new(now.to_unix),
-      "nonce"          => JSON::Any.new(nonce),
       "email"          => JSON::Any.new("ada@example.com"),
       "email_verified" => JSON::Any.new(true),
       "name"           => JSON::Any.new("Ada"),
     }
+    nonce.try { |value| claims["nonce"] = JSON::Any.new(value) }
     @claims.call(claims)
     if sign = @sign
       sign.call(claims)
@@ -135,6 +146,7 @@ class FakeProvider
         token_endpoint:                                 "#{base}/token",
         jwks_uri:                                       "#{base}/jwks",
         userinfo_endpoint:                              (@userinfo_url || "#{base}/userinfo" if @userinfo),
+        end_session_endpoint:                           @end_session_url,
         id_token_signing_alg_values_supported:          @algorithms,
         token_endpoint_auth_methods_supported:          @auth_methods,
         code_challenge_methods_supported:               @challenge_methods,
@@ -160,27 +172,55 @@ class FakeProvider
       response.status = status
       return
     end
-    form = URI::Params.parse(context.request.body.try(&.gets_to_end) || "")
+    @token_form = form = URI::Params.parse(context.request.body.try(&.gets_to_end) || "")
     unless client_authenticated?(context.request, form)
       response.status = :unauthorized
       {error: "invalid_client"}.to_json(response)
       return
     end
-    grant = @grants.delete(form["code"]? || "")
-    verifier = form["code_verifier"]? || ""
-    unless grant && form["grant_type"]? == "authorization_code" && form["redirect_uri"]? == grant.redirect_uri &&
-           OIDC::PKCE.challenge(verifier) == grant.challenge
+    refresh = form["grant_type"]? == "refresh_token"
+    unless body = refresh ? refresh_grant(form) : code_grant(form)
       response.status = :bad_request
-      {error: "invalid_grant", error_description: "the code is invalid"}.to_json(response)
+      {error: "invalid_grant", error_description: "the #{refresh ? "refresh token" : "code"} is invalid"}.to_json(response)
       return
     end
-    {
-      access_token:  "at",
-      token_type:    @token_type,
-      expires_in:    @expires_in,
-      refresh_token: "rt",
-      id_token:      id_token(grant.nonce),
-    }.to_json(response)
+    body.merge(@token_fields).to_json(response)
+  end
+
+  # The token response for a valid code and PKCE verifier, with the refresh token `rt`.
+  private def code_grant(form : URI::Params) : Hash(String, JSON::Any)?
+    grant = @grants.delete(form["code"]? || "")
+    verifier = form["code_verifier"]? || ""
+    return unless grant && form["grant_type"]? == "authorization_code" && form["redirect_uri"]? == grant.redirect_uri &&
+                  OIDC::PKCE.challenge(verifier) == grant.challenge
+    @refresh_tokens << "rt"
+    token_body("at", id_token(grant.nonce), "rt")
+  end
+
+  # The token response for a valid refresh token: the access token `at2`, an ID token without a
+  # nonce if `#refresh_id_token?`, and a new refresh token (`rt2`, `rt3`, …) if
+  # `#rotate_refresh_token?`, which revokes the old one.
+  private def refresh_grant(form : URI::Params) : Hash(String, JSON::Any)?
+    refresh_token = form["refresh_token"]? || ""
+    return unless @refresh_tokens.includes?(refresh_token)
+    if @rotate_refresh_token
+      @refresh_tokens.delete(refresh_token)
+      @rotations += 1
+      new_refresh_token = "rt#{@rotations + 1}"
+      @refresh_tokens << new_refresh_token
+    end
+    token_body("at2", (id_token(nil) if @refresh_id_token), new_refresh_token)
+  end
+
+  private def token_body(access_token : String, id_token : String?, refresh_token : String?) : Hash(String, JSON::Any)
+    body = {
+      "access_token" => JSON::Any.new(access_token),
+      "token_type"   => JSON::Any.new(@token_type),
+      "expires_in"   => @expires_in,
+    }
+    id_token.try { |value| body["id_token"] = JSON::Any.new(value) }
+    refresh_token.try { |value| body["refresh_token"] = JSON::Any.new(value) }
+    body
   end
 
   # Answers for the access token `at` (RFC 6750, section 2.1).

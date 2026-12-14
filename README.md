@@ -36,8 +36,9 @@ provider = Radbas::OIDC::Provider.new(
 #    the callback, e.g. as JSON in a short-lived HttpOnly cookie, and send the user to the provider.
 request = Radbas::OIDC::AuthorizationRequest.new
 cookies["oidc"] = request.to_json
-redirect_to provider.authorize_uri(request)
-# Further parameters are optional, e.g. to skip AWS Cognito's login page:
+redirect_to provider.authorize_uri(request) # an encoded URI; `#to_s` if you need a String
+# Further parameters are optional, as a Hash, URI::Params or other pairs of strings, e.g. to skip
+# AWS Cognito's login page:
 # provider.authorize_uri(request, {"identity_provider" => "Google", "lang" => "de"})
 
 # 2. The callback: pass its query and the kept request. This checks `iss` and `state`, raises for an
@@ -57,12 +58,22 @@ tokens = login.tokens
 tokens.access_token  # e.g. for the UserInfo endpoint or an API
 tokens.refresh_token # => String?
 tokens.expires_in    # => Int64?, in seconds
+tokens.expires_at    # => Time?, when the access token expires
 
 # 3. Optional: more claims from the UserInfo endpoint, for the same user.
 info = provider.userinfo(login)
 info.subject # => "248289761001", the ID token's
 info.email   # => "ada@example.com"
 info.raw     # => every claim, as JSON::Any
+
+# 4. Optional: new tokens with the refresh token, e.g. once `tokens.expires_at` has passed. Keep
+#    the returned login in place of the old one: its refresh token may be a new one.
+login = provider.refresh(login)
+
+# 5. Optional: log out at the provider too. Nil if it has no `end_session_endpoint`.
+redirect_to provider.logout_uri(login.tokens.id_token, "https://app.example.com/") || "/"
+# Cognito takes its own `logout_uri` instead (an allowed sign-out URL of the app client):
+# provider.logout_uri(extra: {"logout_uri" => "https://app.example.com/"})
 ```
 
 ### Behavior
@@ -80,9 +91,12 @@ info.raw     # => every claim, as JSON::Any
   - The key is found by `kid` (without one, the only key that fits), and its type, curve, `use` and `key_ops` must fit the algorithm.
   - `iss` must equal the issuer, and `aud` must contain the client id. Further audiences are accepted only if `azp` is the client id, and an `azp` must always be the client id. This is stricter than errata set 2, which leaves `azp` to extensions. `sub` and `nonce` must be present, and the nonce must match.
   - `exp` must lie in the future. `iat` must be present and not lie in the future, nor `nbf` if present. Each check allows 60 seconds of leeway.
+- **Refresh** (`#refresh`) uses the `refresh_token` grant (RFC 6749, section 6), with the same client authentication and without `scope`, so the original grant applies. A new refresh token replaces the old one; without one, the old one is kept. A new ID token is verified like the first, except that it needs no nonce, and its `sub`, `aud` and `azp` must be those of the login (OpenID Connect Core 1.0, section 12.2). Without one, the login's ID token and claims are kept.
+- **Expiry**: `Tokens#expires_at` is `expires_in` after the tokens were received. A provider's own `expires_at` is ignored.
+- **Logout** (`#logout_uri`) follows OpenID Connect RP-Initiated Logout 1.0: the `end_session_endpoint` with `client_id` and, if given, `id_token_hint`, `post_logout_redirect_uri` and `state`. Whether it honors the redirect is up to the provider and the registered URIs.
 - **UserInfo** (`#userinfo`) sends the access token as a Bearer header. The response's `sub` must equal the ID token's (OpenID Connect Core 1.0, section 5.3.2). Signed or encrypted responses (`application/jwt`) are not supported.
 - **Errors** are subclasses of `Radbas::OIDC::Error`:
-  - `VerificationError`: the login was refused. The callback doesn't belong to the request, the provider refused the code (`invalid_grant`, e.g. a wrong PKCE verifier or a used code), or the ID token failed verification.
+  - `VerificationError`: the login was refused. The callback doesn't belong to the request, the provider refused the code or the refresh token (`invalid_grant`, e.g. a wrong PKCE verifier, a used code, or an expired refresh token: log in again), or the ID token failed verification.
     - `AuthorizationError`: the provider answered with an error. `#error` is its code, e.g. `access_denied` when the user declined; `#description` is for developers, not users.
   - `ProviderError`: the provider couldn't be reached or answered badly. `DiscoveryError` is one of them.
 - A `Provider` can be shared between fibers and threads. Its `inspect` leaves out the client secret.

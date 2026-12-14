@@ -9,6 +9,8 @@ struct Radbas::OIDC::Metadata
   getter jwks_uri : String
   # Recommended, not required: `Provider#userinfo` needs it.
   getter userinfo_endpoint : String?
+  # Where to log out (OpenID Connect RP-Initiated Logout 1.0): `Provider#logout_uri` needs it.
+  getter end_session_endpoint : String?
   # Required by the specification. Every provider must support RS256, so it is the fallback.
   getter id_token_signing_alg_values_supported : Array(String) = ["RS256"]
   # Without it, the specification's default applies: `client_secret_basic`.

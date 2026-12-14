@@ -15,7 +15,7 @@ describe OIDC::Provider do
     with_fake do |fake|
       provider = fake.provider
       request = OIDC::AuthorizationRequest.new("the-state", "the-nonce")
-      uri = URI.parse(provider.authorize_uri(request))
+      uri = provider.authorize_uri(request)
       uri.path.should eq "/authorize"
       params = uri.query_params
       params["prompt"].should eq "login" # kept from the endpoint
@@ -28,7 +28,7 @@ describe OIDC::Provider do
       params["code_challenge"].should eq OIDC::PKCE.challenge(request.verifier)
       params["code_challenge_method"].should eq "S256"
 
-      login = provider.callback(fake.authorize(uri.to_s), request)
+      login = provider.callback(fake.authorize(uri), request)
       claims = login.claims
       claims.issuer.should eq fake.issuer
       claims.subject.should eq "user-1"
@@ -58,7 +58,7 @@ describe OIDC::Provider do
       provider = fake.provider
       request = OIDC::AuthorizationRequest.new("the-state", "the-nonce")
       uri = provider.authorize_uri(request, {"identity_provider" => "Google", "prompt" => "none"})
-      params = URI.parse(uri).query_params
+      params = uri.query_params
       params["identity_provider"].should eq "Google"
       params["prompt"].should eq "none" # replaces the endpoint's own
       params["state"].should eq "the-state"
@@ -68,6 +68,19 @@ describe OIDC::Provider do
           provider.authorize_uri(request, {name => "x"})
         end
       end
+    end
+  end
+
+  it "takes extra parameters as any pairs of strings, and returns an encoded URI" do
+    with_fake do |fake|
+      provider = fake.provider
+      request = OIDC::AuthorizationRequest.new
+      params = provider.authorize_uri(request, URI::Params{"lang" => "de", "prompt" => "consent"}).query_params
+      params["lang"].should eq "de"
+      params["prompt"].should eq "consent"
+      # each parameter once (RFC 6749, section 3.1)
+      provider.authorize_uri(request, [{"lang", "en"}, {"lang", "de"}]).query_params.fetch_all("lang").should eq ["de"]
+      provider.authorize_uri(request).to_s.should contain "&redirect_uri=http%3A%2F%2Fapp.test%2Fcallback&"
     end
   end
 
@@ -140,6 +153,143 @@ describe OIDC::Provider do
 
       fake.token_type = "mac"
       expect_raises(OIDC::ProviderError, "token type mac") { login(fake, fake.provider) }
+    end
+  end
+
+  it "computes when the access token expires, and ignores the provider's own expires_at" do
+    with_fake do |fake|
+      now = Time.utc
+      fake.token_fields = {"expires_at" => JSON::Any.new(1_700_000_000_i64)}
+      tokens = login(fake, fake.provider, now).tokens
+      tokens.expires_at.should eq now + 300.seconds
+      OIDC::Tokens.from_json(tokens.to_json).expires_at.try(&.to_unix).should eq (now + 300.seconds).to_unix
+
+      fake.expires_in = JSON::Any.new(nil)
+      login(fake, fake.provider).tokens.expires_at.should be_nil
+      fake.expires_in = JSON::Any.new(Int64::MAX)
+      login(fake, fake.provider).tokens.expires_at.should be_nil
+      fake.expires_in = JSON::Any.new(-1_i64)
+      login(fake, fake.provider).tokens.expires_at.should be_nil
+    end
+  end
+
+  it "refreshes the tokens and verifies the new ID token (RFC 6749, section 6; Core 12.2)" do
+    with_fake do |fake|
+      now = Time.utc
+      provider = fake.provider
+      login = login(fake, provider, now)
+      refreshed = provider.refresh(login, now + 1.minute)
+      fake.token_form.to_s.should eq "grant_type=refresh_token&refresh_token=rt" # no scope: the grant's
+      fake.client_auth.should eq "basic"
+      tokens = refreshed.tokens
+      tokens.access_token.should eq "at2"
+      tokens.expires_at.should eq now + 1.minute + 300.seconds
+      tokens.refresh_token.should eq "rt" # none in the response: the old one is kept
+      tokens.id_token.should_not eq login.tokens.id_token
+      refreshed.claims.subject.should eq "user-1"
+      refreshed.claims.raw["nonce"]?.should be_nil # none needed
+
+      fake.claims = ->(claims : Hash(String, JSON::Any)) do
+        claims["aud"] = JSON::Any.new([JSON::Any.new(CLIENT_ID)])
+        nil
+      end
+      provider.refresh(login).claims.subject.should eq "user-1" # the same audience, as an array
+    end
+  end
+
+  it "keeps what a refresh leaves out, and replaces a rotated refresh token" do
+    with_fake do |fake|
+      provider = fake.provider
+      login = login(fake, provider)
+      fake.refresh_id_token = false
+      fake.rotate_refresh_token = true
+      refreshed = provider.refresh(login)
+      refreshed.claims.should eq login.claims
+      refreshed.tokens.id_token.should eq login.tokens.id_token
+      refreshed.tokens.refresh_token.should eq "rt2"
+      provider.refresh(refreshed).tokens.refresh_token.should eq "rt3"
+      # the provider revoked the old one
+      expect_raises(OIDC::VerificationError, "refused the refresh token: invalid_grant") { provider.refresh(login) }
+    end
+  end
+
+  it "refreshes as a public client" do
+    with_fake do |fake|
+      provider = fake.provider(secret: nil)
+      provider.refresh(login(fake, provider)).tokens.access_token.should eq "at2"
+      fake.client_auth.should eq "none"
+    end
+  end
+
+  it "refuses a refreshed ID token about another user or for another client (Core 12.2)" do
+    with_fake do |fake|
+      provider = fake.provider
+      login = login(fake, provider)
+      fake.claims = ->(claims : Hash(String, JSON::Any)) do
+        claims["sub"] = JSON::Any.new("user-2")
+        nil
+      end
+      expect_raises(OIDC::VerificationError, "not the subject of the login") { provider.refresh(login) }
+      fake.claims = ->(claims : Hash(String, JSON::Any)) do
+        claims["aud"] = JSON::Any.new([JSON::Any.new(CLIENT_ID), JSON::Any.new("other")])
+        claims["azp"] = JSON::Any.new(CLIENT_ID)
+        nil
+      end
+      expect_raises(OIDC::VerificationError, "not the audience of the login") { provider.refresh(login) }
+      fake.claims = ->(claims : Hash(String, JSON::Any)) do
+        claims["azp"] = JSON::Any.new(CLIENT_ID)
+        nil
+      end
+      expect_raises(OIDC::VerificationError, "not the authorized party of the login") { provider.refresh(login) }
+      fake.claims = ->(claims : Hash(String, JSON::Any)) do
+        claims["iss"] = JSON::Any.new("https://evil.example.com")
+        nil
+      end
+      expect_raises(OIDC::VerificationError, "wrong issuer") { provider.refresh(login) }
+    end
+  end
+
+  it "refuses a refresh without a refresh token, or with one the provider refuses" do
+    with_fake do |fake|
+      provider = fake.provider
+      login = login(fake, provider)
+      without = OIDC::Login.new(login.claims, OIDC::Tokens.new("at", "Bearer", login.tokens.id_token))
+      expect_raises(ArgumentError, "no refresh token") { provider.refresh(without) }
+      unknown = OIDC::Login.new(login.claims, OIDC::Tokens.new("at", "Bearer", login.tokens.id_token, refresh_token: "other"))
+      expect_raises(OIDC::VerificationError, "refused the refresh token: invalid_grant: the refresh token is invalid") do
+        provider.refresh(unknown)
+      end
+      fake.token_status = :internal_server_error
+      expect_raises(OIDC::ProviderError, "answered 500") { provider.refresh(login) }
+    end
+  end
+
+  it "builds the logout URI (RP-Initiated Logout 1.0)" do
+    with_fake do |fake|
+      fake.end_session_url = "#{fake.issuer}/logout?ui_locales=de"
+      provider = fake.provider
+      uri = provider.logout_uri("the-id-token", "http://app.test/", "the-state", {"logout_hint" => "john"}).should be_a(URI)
+      uri.path.should eq "/logout"
+      uri.query.should eq "ui_locales=de&logout_hint=john&client_id=client&id_token_hint=the-id-token" \
+                          "&post_logout_redirect_uri=http%3A%2F%2Fapp.test%2F&state=the-state"
+      # Cognito's own parameter
+      provider.logout_uri(extra: {"logout_uri" => "http://app.test/"}).try(&.query)
+        .should eq "ui_locales=de&logout_uri=http%3A%2F%2Fapp.test%2F&client_id=client"
+
+      OIDC::Provider::LOGOUT_PARAMETERS.each do |name|
+        expect_raises(ArgumentError, "#{name} is set by the logout request") { provider.logout_uri(extra: {name => "x"}) }
+      end
+    end
+  end
+
+  it "has no logout URI without an end session endpoint, and needs https for it" do
+    with_fake do |fake|
+      provider = fake.provider
+      provider.logout_uri.should be_nil
+      # a reserved parameter is refused all the same
+      expect_raises(ArgumentError, "state is set by the logout request") { provider.logout_uri(extra: {"state" => "x"}) }
+      fake.end_session_url = "http://login.example.com/logout"
+      expect_raises(OIDC::DiscoveryError, "without https: http://login.example.com/logout") { fake.provider.discover }
     end
   end
 
@@ -362,6 +512,9 @@ describe OIDC::Provider do
       expect_raises(OIDC::ProviderError, "answered 500") { provider.exchange(code, request.verifier, request.nonce) }
       fake.token_status = :ok # no body
       expect_raises(OIDC::ProviderError, "malformed") { provider.exchange(code, request.verifier, request.nonce) }
+      fake.token_status = nil
+      fake.token_fields = {"id_token" => JSON::Any.new(nil)}
+      expect_raises(OIDC::ProviderError, "no ID token") { login(fake, provider) }
     end
   end
 
@@ -408,6 +561,10 @@ describe OIDC::Provider do
     fake.close
     provider = OIDC::Provider.new(issuer, CLIENT_ID, CLIENT_SECRET, REDIRECT_URI)
     expect_raises(OIDC::DiscoveryError, "can't be reached") { provider.authorize_uri(OIDC::AuthorizationRequest.new) }
+    # a reserved parameter is refused before discovery
+    expect_raises(ArgumentError, "state is set by the authorization request") do
+      provider.authorize_uri(OIDC::AuthorizationRequest.new, {"state" => "x"})
+    end
     expect_raises(OIDC::ProviderError) { provider.discover }
   end
 
