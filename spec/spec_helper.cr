@@ -62,7 +62,7 @@ class FakeProvider
   # The advertised UserInfo endpoint, `<base>/userinfo` by default.
   property userinfo_url : String?
   # The UserInfo response for a valid access token, as JSON.
-  property userinfo_body = %({"sub": "user-1", "email": "ada@example.com", "email_verified": true, "name": "Ada"})
+  property userinfo_body = %({"sub": "user-1", "email": "john@example.com", "email_verified": true, "name": "John"})
   property userinfo_content_type = "application/json"
   # The `Authorization` header of the last UserInfo request.
   getter userinfo_authorization : String?
@@ -95,8 +95,11 @@ class FakeProvider
     @server.close
   end
 
-  def provider(issuer : String = @issuer, scopes : String = OIDC::Provider::DEFAULT_SCOPES,
-               secret : String? = CLIENT_SECRET) : OIDC::Provider
+  def provider(
+    issuer : String = @issuer,
+    scopes : String = OIDC::Provider::DEFAULT_SCOPES,
+    secret : String? = CLIENT_SECRET,
+  ) : OIDC::Provider
     OIDC::Provider.new(issuer, CLIENT_ID, secret, REDIRECT_URI, scopes)
   end
 
@@ -120,9 +123,9 @@ class FakeProvider
       "aud"            => JSON::Any.new(CLIENT_ID),
       "exp"            => JSON::Any.new((now + 5.minutes).to_unix),
       "iat"            => JSON::Any.new(now.to_unix),
-      "email"          => JSON::Any.new("ada@example.com"),
+      "email"          => JSON::Any.new("john@example.com"),
       "email_verified" => JSON::Any.new(true),
-      "name"           => JSON::Any.new("Ada"),
+      "name"           => JSON::Any.new("John"),
     }
     nonce.try { |value| claims["nonce"] = JSON::Any.new(value) }
     @claims.call(claims)
@@ -190,9 +193,9 @@ class FakeProvider
   # The token response for a valid code and PKCE verifier, with the refresh token `rt`.
   private def code_grant(form : URI::Params) : Hash(String, JSON::Any)?
     grant = @grants.delete(form["code"]? || "")
-    verifier = form["code_verifier"]? || ""
-    return unless grant && form["grant_type"]? == "authorization_code" && form["redirect_uri"]? == grant.redirect_uri &&
-                  OIDC::PKCE.challenge(verifier) == grant.challenge
+    return unless grant
+    return unless form["grant_type"]? == "authorization_code" && form["redirect_uri"]? == grant.redirect_uri
+    return unless OIDC::PKCE.challenge(form["code_verifier"]? || "") == grant.challenge
     @refresh_tokens << "rt"
     token_body("at", id_token(grant.nonce), "rt")
   end

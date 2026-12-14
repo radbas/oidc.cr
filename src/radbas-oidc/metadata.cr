@@ -19,4 +19,15 @@ struct Radbas::OIDC::Metadata
   getter code_challenge_methods_supported : Array(String)?
   # Whether the authorization response carries `iss` (RFC 9207).
   getter? authorization_response_iss_parameter_supported : Bool = false
+
+  # Every endpoint the provider names.
+  def endpoints : Array(String)
+    [
+      @authorization_endpoint,
+      @token_endpoint,
+      @jwks_uri,
+      @userinfo_endpoint,
+      @end_session_endpoint,
+    ].compact
+  end
 end

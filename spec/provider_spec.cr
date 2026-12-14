@@ -1,8 +1,8 @@
 require "./spec_helper"
 
 # Verifies an ID token from *fake* directly, as `#exchange` would after the code exchange.
-private def verify(fake : FakeProvider, provider : OIDC::Provider, nonce = "n", now = Time.utc) : OIDC::Claims
-  provider.verify(fake.id_token("n"), nonce, now)
+private def verify(fake : FakeProvider, provider : OIDC::Provider, now = Time.utc) : OIDC::Claims
+  provider.verify(fake.id_token("n"), "n", now)
 end
 
 private def refuses(fake : FakeProvider, message : String, &change : Hash(String, JSON::Any) ->) : Nil
@@ -32,9 +32,9 @@ describe OIDC::Provider do
       claims = login.claims
       claims.issuer.should eq fake.issuer
       claims.subject.should eq "user-1"
-      claims.email.should eq "ada@example.com"
+      claims.email.should eq "john@example.com"
       claims.email_verified?.should be_true
-      claims.name.should eq "Ada"
+      claims.name.should eq "John"
       claims.raw["aud"].should eq CLIENT_ID
       tokens = login.tokens
       tokens.access_token.should eq "at"
@@ -300,9 +300,9 @@ describe OIDC::Provider do
       info = provider.userinfo(login)
       fake.userinfo_authorization.should eq "Bearer at"
       info.subject.should eq "user-1"
-      info.email.should eq "ada@example.com"
+      info.email.should eq "john@example.com"
       info.email_verified?.should be_true
-      info.name.should eq "Ada"
+      info.name.should eq "John"
       info.raw["sub"].should eq "user-1"
       provider.userinfo("at", "user-1").subject.should eq "user-1"
     end
@@ -314,7 +314,7 @@ describe OIDC::Provider do
       login = login(fake, provider)
       fake.userinfo_body = %({"sub": "user-2"})
       expect_raises(OIDC::VerificationError, "subject") { provider.userinfo(login) }
-      fake.userinfo_body = %({"email": "ada@example.com"})
+      fake.userinfo_body = %({"email": "john@example.com"})
       expect_raises(OIDC::VerificationError, "subject") { provider.userinfo(login) }
       fake.userinfo_body = %({"sub": 1})
       expect_raises(OIDC::VerificationError, "subject") { provider.userinfo(login) }

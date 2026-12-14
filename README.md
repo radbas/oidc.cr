@@ -49,9 +49,9 @@ login = provider.callback(query_params, request)
 claims = login.claims
 claims.issuer          # => "https://login.example.com"
 claims.subject         # => "248289761001", stable per issuer: link accounts by issuer and subject
-claims.email           # => "ada@example.com"
+claims.email           # => "john@example.com"
 claims.email_verified? # => true, false if the claim is missing
-claims.name            # => "Ada Lovelace"
+claims.name            # => "John Doe"
 claims.raw             # => every claim, as JSON::Any
 
 tokens = login.tokens
@@ -63,7 +63,7 @@ tokens.expires_at    # => Time?, when the access token expires
 # 3. Optional: more claims from the UserInfo endpoint, for the same user.
 info = provider.userinfo(login)
 info.subject # => "248289761001", the ID token's
-info.email   # => "ada@example.com"
+info.email   # => "john@example.com"
 info.raw     # => every claim, as JSON::Any
 
 # 4. Optional: new tokens with the refresh token, e.g. once `tokens.expires_at` has passed. Keep
