@@ -1,5 +1,5 @@
 name: radbas-oidc
-version: 0.2.0
+version: 0.3.0
 description: OpenID Connect client for the authorization code flow with PKCE.
 repository: https://github.com/radbas/oidc.cr
 
