@@ -30,4 +30,25 @@ struct Radbas::OIDC::Metadata
       @end_session_endpoint,
     ].compact
   end
+
+  # Raises `DiscoveryError` unless the document names *issuer*, every endpoint uses https (http
+  # only on a loopback host), and PKCE with `S256` is offered, if the methods are named.
+  def validate(issuer : String) : self
+    unless @issuer == issuer
+      raise DiscoveryError.new("discovery names the issuer #{@issuer}, expected #{issuer}")
+    end
+    endpoints.each do |endpoint|
+      raise DiscoveryError.new("discovery names an endpoint without https: #{endpoint}") unless Transport.secure?(endpoint)
+    end
+    if (methods = @code_challenge_methods_supported) && !methods.includes?("S256")
+      raise DiscoveryError.new("the provider doesn't support PKCE with S256")
+    end
+    self
+  end
+
+  # Whether the provider offers `client_secret_post` but not `client_secret_basic`.
+  def client_secret_post? : Bool
+    methods = @token_endpoint_auth_methods_supported
+    methods.includes?("client_secret_post") && !methods.includes?("client_secret_basic")
+  end
 end

@@ -2,7 +2,7 @@
 # The provider's signing keys (its JWK set), cached. The key set is fetched on first use, again
 # once it is older than `MAX_AGE`, so a withdrawn key isn't trusted for long, and again when a
 # token names an unknown key (key rotation), at most once per `REFRESH`.
-class Radbas::OIDC::KeySet
+class Radbas::OIDC::JWS::KeySet
   REFRESH = 10.seconds
   MAX_AGE = 1.hour
 
@@ -12,8 +12,8 @@ class Radbas::OIDC::KeySet
   @fetched_at : Time?
   @mutex = Mutex.new
 
-  # The key for *kid* and *alg*. Yields to fetch the key set when needed. Raises
-  # `VerificationError` if no key fits.
+  # The key for *kid* and *alg*. Yields to fetch the key set when needed. Raises `JWS::Error` if
+  # no key fits.
   def key(kid : String?, alg : String, now : Time, & : -> Array(JWK)) : JWK
     @mutex.synchronize do
       age = @fetched_at.try { |fetched_at| now - fetched_at }
@@ -21,7 +21,7 @@ class Radbas::OIDC::KeySet
         @keys = yield
         @fetched_at = now
       end
-      find(kid, alg) || raise VerificationError.new("ID token: no key #{kid.inspect} for #{alg} in the key set")
+      find(kid, alg) || raise Error.new("no key #{kid.inspect} for #{alg} in the key set")
     end
   end
 

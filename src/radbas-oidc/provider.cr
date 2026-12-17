@@ -33,12 +33,6 @@ class Radbas::OIDC::Provider
   # The logout request parameters that `#logout_uri` sets itself.
   LOGOUT_PARAMETERS = %w[client_id id_token_hint post_logout_redirect_uri state]
 
-  CONNECT_TIMEOUT = 5.seconds
-  READ_TIMEOUT    = 10.seconds
-
-  # Hosts that may be reached over plain http, for development.
-  private LOOPBACK = {"localhost", "127.0.0.1", "::1"}
-
   getter issuer : String
   getter client_id : String
   getter redirect_uri : String
@@ -60,7 +54,7 @@ class Radbas::OIDC::Provider
     @scopes : String = DEFAULT_SCOPES,
   )
     raise ArgumentError.new("scopes must include openid") unless @scopes.split.includes?("openid")
-    raise ArgumentError.new("the issuer must use https: #{@issuer}") unless secure?(@issuer)
+    raise ArgumentError.new("the issuer must use https: #{@issuer}") unless Transport.secure?(@issuer)
     @verifier = IDTokenVerifier.new(@issuer, @client_id)
   end
 
@@ -218,7 +212,7 @@ class Radbas::OIDC::Provider
   def userinfo(access_token : String, subject : String) : UserInfo
     url = discover.userinfo_endpoint || raise ProviderError.new("the provider has no UserInfo endpoint")
     headers = HTTP::Headers{"Accept" => "application/json", "Authorization" => "Bearer #{access_token}"}
-    response = with_client(url) { |client, uri| client.get(uri.request_target, headers: headers) }
+    response = Transport.with_client(url) { |client, uri| client.get(uri.request_target, headers: headers) }
     unless response.success?
       # RFC 6750, section 3: the error is in the WWW-Authenticate header
       error = response.headers["WWW-Authenticate"]?.try { |challenge| " (#{challenge})" }
@@ -227,7 +221,7 @@ class Radbas::OIDC::Provider
     if response.mime_type.try(&.media_type) == "application/jwt"
       raise ProviderError.new("signed or encrypted UserInfo responses are not supported")
     end
-    claims = parse("the UserInfo response") { JSON.parse(response.body) }
+    claims = Transport.parse("the UserInfo response") { JSON.parse(response.body) }
     raise ProviderError.new("the UserInfo response is not an object") unless claims.as_h?
     unless claims["sub"]?.try(&.as_s?) == subject
       raise VerificationError.new("UserInfo: the subject is not the ID token's")
@@ -238,20 +232,11 @@ class Radbas::OIDC::Provider
   private def fetch_metadata : Metadata
     url = "#{@issuer.chomp('/')}/.well-known/openid-configuration"
     metadata = begin
-      get(url, Metadata)
+      Transport.get_json(url, Metadata)
     rescue ex : ProviderError
       raise DiscoveryError.new(ex.message, cause: ex)
     end
-    unless metadata.issuer == @issuer
-      raise DiscoveryError.new("discovery names the issuer #{metadata.issuer}, expected #{@issuer}")
-    end
-    metadata.endpoints.each do |endpoint|
-      raise DiscoveryError.new("discovery names an endpoint without https: #{endpoint}") unless secure?(endpoint)
-    end
-    if (methods = metadata.code_challenge_methods_supported) && !methods.includes?("S256")
-      raise DiscoveryError.new("the provider doesn't support PKCE with S256")
-    end
-    metadata
+    metadata.validate(@issuer)
   end
 
   # RFC 9207: if the authorization response names an issuer, it must be this provider. It must
@@ -294,7 +279,7 @@ class Radbas::OIDC::Provider
       end
       raise ProviderError.new("the token endpoint answered #{response.status_code} #{error}".rstrip)
     end
-    tokens = parse("the token response") { TokenResponse.from_json(response.body) }
+    tokens = Transport.parse("the token response") { TokenResponse.from_json(response.body) }
     unless tokens.token_type.compare("Bearer", case_insensitive: true) == 0
       raise ProviderError.new("the token response has the token type #{tokens.token_type}, expected Bearer")
     end
@@ -305,7 +290,7 @@ class Radbas::OIDC::Provider
   private def verify_signed(id_token : String, now : Time) : Claims
     metadata = discover
     @verifier.verify(id_token, metadata.id_token_signing_alg_values_supported, now) do
-      get(metadata.jwks_uri, JWKSet).keys
+      Transport.get_json(metadata.jwks_uri, JWS::JWKSet).keys
     end
   end
 
@@ -315,7 +300,7 @@ class Radbas::OIDC::Provider
     metadata = discover
     headers = HTTP::Headers{"Accept" => "application/json"}
     secret = @client_secret
-    if secret.nil? || client_secret_post?(metadata)
+    if secret.nil? || metadata.client_secret_post?
       form["client_id"] = @client_id
       secret.try { |value| form["client_secret"] = value }
     else
@@ -323,56 +308,12 @@ class Radbas::OIDC::Provider
       credentials = "#{URI.encode_www_form(@client_id)}:#{URI.encode_www_form(secret)}"
       headers["Authorization"] = "Basic #{Base64.strict_encode(credentials)}"
     end
-    with_client(metadata.token_endpoint) do |client, uri|
+    Transport.with_client(metadata.token_endpoint) do |client, uri|
       client.post(uri.request_target, headers: headers, form: form.to_s)
     end
   end
 
-  # Whether the provider offers `client_secret_post` but not `client_secret_basic`.
-  private def client_secret_post?(metadata : Metadata) : Bool
-    methods = metadata.token_endpoint_auth_methods_supported
-    methods.includes?("client_secret_post") && !methods.includes?("client_secret_basic")
-  end
-
   private def invalid_callback(message : String) : NoReturn
     raise VerificationError.new("callback: #{message}")
-  end
-
-  # Whether *url* uses https, or http on a loopback host.
-  private def secure?(url : String) : Bool
-    uri = URI.parse(url)
-    return false unless uri.host.presence
-    uri.scheme == "https" || (uri.scheme == "http" && LOOPBACK.includes?(uri.hostname))
-  rescue URI::Error
-    false
-  end
-
-  private def get(url : String, type : T.class) : T forall T
-    response = with_client(url) do |client, uri|
-      client.get(uri.request_target, headers: HTTP::Headers{"Accept" => "application/json"})
-    end
-    raise ProviderError.new("#{url} answered #{response.status_code}") unless response.success?
-    parse(url) { T.from_json(response.body) }
-  end
-
-  # Yields a client for *url*, with timeouts, and the parsed *url*, and closes the client.
-  private def with_client(url : String, &)
-    uri = URI.parse(url)
-    client = HTTP::Client.new(uri)
-    client.connect_timeout = CONNECT_TIMEOUT
-    client.read_timeout = READ_TIMEOUT
-    begin
-      yield client, uri
-    ensure
-      client.close
-    end
-  rescue ex : IO::Error | OpenSSL::Error | URI::Error | ArgumentError
-    raise ProviderError.new("#{url} can't be reached: #{ex.message}", cause: ex)
-  end
-
-  private def parse(what : String, &)
-    yield
-  rescue ex : JSON::ParseException
-    raise ProviderError.new("#{what} is malformed: #{ex.message}", cause: ex)
   end
 end

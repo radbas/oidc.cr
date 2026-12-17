@@ -5,7 +5,7 @@ require "./spec_helper"
 VECTORS = [RSA1, EC256, EC384].to_h { |key| {key, File.read("#{__DIR__}/fixtures/#{key.kid}.jws").chomp} }
 
 private def public_key(jwk : JSON::Any) : OIDC::JWS::PublicKey
-  (OIDC::JWK.parse?(jwk) || raise "unparsable JWK").public_key
+  (OIDC::JWS::JWK.parse?(jwk) || raise "unparsable JWK").public_key
 end
 
 private def decode(token : String, key : TestKey) : JSON::Any
@@ -87,7 +87,7 @@ describe OIDC::JWS do
   end
 end
 
-describe OIDC::JWKSet do
+describe OIDC::JWS::JWKSet do
   it "leaves out keys whose members don't parse" do
     json = {keys: [
       JSON.parse(%({"kid": "no-kty"})),
@@ -96,10 +96,10 @@ describe OIDC::JWKSet do
       JSON.parse(%({"kty": "OKP", "kid": "okp", "crv": "Ed25519", "x": "AA"})),
       RSA1.jwk,
     ]}.to_json
-    OIDC::JWKSet.from_json(json).keys.map(&.kid).should eq %w[okp rsa1]
+    OIDC::JWS::JWKSet.from_json(json).keys.map(&.kid).should eq %w[okp rsa1]
   end
 
   it "needs keys" do
-    expect_raises(JSON::ParseException, "no keys") { OIDC::JWKSet.from_json(%({})) }
+    expect_raises(JSON::ParseException, "no keys") { OIDC::JWS::JWKSet.from_json(%({})) }
   end
 end
