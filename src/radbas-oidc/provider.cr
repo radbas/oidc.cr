@@ -305,7 +305,7 @@ class Radbas::OIDC::Provider
   private def verify_signed(id_token : String, now : Time) : Claims
     metadata = discover
     @verifier.verify(id_token, metadata.id_token_signing_alg_values_supported, now) do
-      get(metadata.jwks_uri, JWT::JWKS::JWKSet).keys
+      get(metadata.jwks_uri, JWKSet).keys
     end
   end
 

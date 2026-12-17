@@ -4,7 +4,7 @@
 
 OpenID Connect client for Crystal: the authorization code flow with PKCE, against any provider (Microsoft Entra ID, Google, Keycloak, Zitadel, Pocket ID, Authentik, …). It discovers the provider, builds the authorization URI, checks the callback, exchanges the code and returns the verified claims of the ID token along with the tokens. What the claims mean for your accounts is up to you.
 
-It builds on [crystal-community/jwt](https://github.com/crystal-community/jwt).
+It has no dependencies beyond the standard library: ID token signatures are verified with the OpenSSL library that Crystal links anyway.
 
 ## Installation
 

@@ -18,7 +18,7 @@ class Radbas::OIDC::IDTokenVerifier
   # The claims of *id_token*, if it is signed by a key of the issuer with an algorithm of
   # `ALGORITHMS` that the provider offers (*offered*), is about a user for this client, and is
   # valid at *now*. Yields to fetch the key set when needed (see `KeySet#key`).
-  def verify(id_token : String, offered : Array(String), now : Time, & : -> Array(JWT::JWKS::JWK)) : Claims
+  def verify(id_token : String, offered : Array(String), now : Time, & : -> Array(JWK)) : Claims
     payload = decode(id_token, offered, now) { yield }
     claims = payload.as_h? || invalid("the claims are not an object")
     check_parties(claims)
@@ -43,18 +43,17 @@ class Radbas::OIDC::IDTokenVerifier
 
   # The payload of *id_token*, if it is signed by a key of the provider with an accepted
   # algorithm.
-  private def decode(id_token : String, offered : Array(String), now : Time, & : -> Array(JWT::JWKS::JWK)) : JSON::Any
-    payload, _ = JWT.decode(id_token, verify: true, validate: false) do |header|
+  private def decode(id_token : String, offered : Array(String), now : Time, & : -> Array(JWK)) : JSON::Any
+    JWS.decode(id_token) do |header|
       alg = header["alg"]?.try(&.as_s?)
       unless alg && ALGORITHMS.includes?(alg) && offered.includes?(alg)
         invalid("algorithm #{alg.inspect} is not accepted")
       end
       # RFC 7515, section 4.1.11: no extension is understood here
       invalid("critical header parameters are not supported") if header.has_key?("crit")
-      @keys.key(header["kid"]?.try(&.as_s?), alg, now) { yield }.to_pem
+      @keys.key(header["kid"]?.try(&.as_s?), alg, now) { yield }.public_key
     end
-    payload
-  rescue ex : JWT::Error | OpenSSL::Error | Base64::Error | JSON::ParseException | TypeCastError
+  rescue ex : JWS::Error
     raise VerificationError.new("ID token: #{ex.message}", cause: ex)
   end
 

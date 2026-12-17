@@ -8,13 +8,13 @@ class Radbas::OIDC::KeySet
 
   private CURVES = {"ES256" => "P-256", "ES384" => "P-384"}
 
-  @keys = [] of JWT::JWKS::JWK
+  @keys = [] of JWK
   @fetched_at : Time?
   @mutex = Mutex.new
 
   # The key for *kid* and *alg*. Yields to fetch the key set when needed. Raises
   # `VerificationError` if no key fits.
-  def key(kid : String?, alg : String, now : Time, & : -> Array(JWT::JWKS::JWK)) : JWT::JWKS::JWK
+  def key(kid : String?, alg : String, now : Time, & : -> Array(JWK)) : JWK
     @mutex.synchronize do
       age = @fetched_at.try { |fetched_at| now - fetched_at }
       if age.nil? || age >= MAX_AGE || (age >= REFRESH && find(kid, alg).nil?)
@@ -27,13 +27,13 @@ class Radbas::OIDC::KeySet
 
   # The signing key with *kid* whose type fits *alg*. Without *kid*, the only key that fits
   # (OpenID Connect Core 1.0, section 10.1).
-  private def find(kid : String?, alg : String) : JWT::JWKS::JWK?
+  private def find(kid : String?, alg : String) : JWK?
     candidates = @keys.select { |jwk| fits?(jwk, alg) }
     return candidates.find(&.kid.==(kid)) if kid
     candidates.first if candidates.size == 1
   end
 
-  private def fits?(jwk : JWT::JWKS::JWK, alg : String) : Bool
+  private def fits?(jwk : JWK, alg : String) : Bool
     return false if jwk.alg.try(&.!=(alg)) || jwk.use.try(&.!=("sig"))
     return false if jwk.key_ops.try { |ops| !ops.includes?("verify") }
     if alg.starts_with?("RS")

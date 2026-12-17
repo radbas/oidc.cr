@@ -3,8 +3,7 @@ require "crypto/subtle"
 require "digest/sha256"
 require "http/client"
 require "json"
-require "jwt"
-require "jwt/jwks/jwk"
+require "openssl"
 
 # An OpenID Connect client for the authorization code flow with PKCE.
 #

@@ -404,7 +404,7 @@ describe OIDC::Provider do
       fake.keys = [RSA1]
       verify(fake, fake.provider).subject.should eq "user-1"
       # without a kid, RSA1 is still the only key that fits
-      fake.sign = ->(claims : Hash(String, JSON::Any)) { JWT.encode(claims, RSA1.pem, :rs256) }
+      fake.sign = ->(claims : Hash(String, JSON::Any)) { sign_jwt(claims, kid: nil) }
       verify(fake, fake.provider).subject.should eq "user-1"
     end
   end
@@ -412,7 +412,7 @@ describe OIDC::Provider do
   it "refuses a key whose type doesn't fit the algorithm" do
     with_fake do |fake|
       # an RS256 token naming the EC key
-      fake.sign = ->(claims : Hash(String, JSON::Any)) { JWT.encode(claims, RSA1.pem, :rs256, kid: EC256.kid) }
+      fake.sign = ->(claims : Hash(String, JSON::Any)) { sign_jwt(claims, kid: EC256.kid) }
       expect_raises(OIDC::VerificationError, "no key") { verify(fake, fake.provider) }
     end
   end
@@ -459,10 +459,10 @@ describe OIDC::Provider do
 
   it "refuses alg none, HS256 signed with the public key, and algorithms the provider doesn't offer" do
     with_fake do |fake|
-      fake.sign = ->(claims : Hash(String, JSON::Any)) { JWT.encode(claims, "", :none, kid: RSA1.kid) }
+      fake.sign = ->(claims : Hash(String, JSON::Any)) { sign_jwt(claims, alg: "none") }
       expect_raises(OIDC::VerificationError, %(algorithm "none")) { verify(fake, fake.provider) }
 
-      fake.sign = ->(claims : Hash(String, JSON::Any)) { JWT.encode(claims, RSA1.public_pem, :hs256, kid: RSA1.kid) }
+      fake.sign = ->(claims : Hash(String, JSON::Any)) { sign_jwt(claims, alg: "HS256") }
       expect_raises(OIDC::VerificationError, %(algorithm "HS256")) { verify(fake, fake.provider) }
 
       fake.sign = nil
@@ -473,7 +473,7 @@ describe OIDC::Provider do
 
   it "refuses critical header parameters" do
     with_fake do |fake|
-      fake.sign = ->(claims : Hash(String, JSON::Any)) { JWT.encode(claims, RSA1.pem, :rs256, kid: RSA1.kid, crit: ["exp"]) }
+      fake.sign = ->(claims : Hash(String, JSON::Any)) { sign_jwt(claims, crit: ["exp"]) }
       expect_raises(OIDC::VerificationError, "critical") { verify(fake, fake.provider) }
     end
   end
@@ -482,12 +482,12 @@ describe OIDC::Provider do
     with_fake do |fake|
       provider = fake.provider
       header, payload, _ = fake.id_token("n").split('.')
-      _, _, other = JWT.encode({"x" => 1}, RSA1.pem, :rs256, kid: RSA1.kid).split('.')
-      expect_raises(OIDC::VerificationError, "Signature verification failed") do
+      _, _, other = sign_jwt({"x" => 1}).split('.')
+      expect_raises(OIDC::VerificationError, "signature verification failed") do
         provider.verify("#{header}.#{payload}.#{other}", "n")
       end
       expect_raises(OIDC::VerificationError, "segments") { provider.verify("a.b", "n") }
-      expect_raises(OIDC::VerificationError, "Base64") { provider.verify("!!.b.c", "n") }
+      expect_raises(OIDC::VerificationError, "base64url") { provider.verify("!!.b.c", "n") }
     end
   end
 

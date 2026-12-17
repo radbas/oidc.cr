@@ -1,26 +1,109 @@
 require "spec"
 require "http/server"
+require "openssl/hmac"
 require "../src/radbas-oidc"
 
 alias OIDC = Radbas::OIDC
 
+# The libcrypto functions for signing test tokens, besides those of the standard library and the
+# library.
+lib LibCrypto
+  fun d2i_autoprivatekey = d2i_AutoPrivateKey(a : Void**, pp : UInt8**, length : LibC::Long) : Void*
+  fun i2d_pubkey = i2d_PUBKEY(pkey : Void*, pp : UInt8**) : LibC::Int
+  fun evp_digest_sign_init = EVP_DigestSignInit(ctx : EVP_MD_CTX, pctx : Void**, md : EVP_MD, engine : Void*, pkey : Void*) : LibC::Int
+  fun evp_digest_sign_final = EVP_DigestSignFinal(ctx : EVP_MD_CTX, sig : UInt8*, siglen : LibC::SizeT*) : LibC::Int
+end
+
 # A test key: the private key as PEM, and the public key as JWK.
-record TestKey, kid : String, alg : JWT::Algorithm, pem : String, jwk : JSON::Any do
-  def self.load(name : String, alg : JWT::Algorithm) : TestKey
+record TestKey, kid : String, alg : String, pem : String, jwk : JSON::Any do
+  def self.load(name : String, alg : String) : TestKey
     dir = "#{__DIR__}/fixtures"
     new(name, alg, File.read("#{dir}/#{name}.pem"), JSON.parse(File.read("#{dir}/#{name}.json")))
   end
 
   # The public key as PEM, as a signer of HS256 with alg confusion would use it.
   def public_pem : String
-    OpenSSL::PKey.read(pem).public_key.to_pem
+    with_pkey do |pkey|
+      der = Bytes.new(LibCrypto.i2d_pubkey(pkey, nil))
+      pointer = der.to_unsafe
+      LibCrypto.i2d_pubkey(pkey, pointerof(pointer))
+      "-----BEGIN PUBLIC KEY-----\n#{Base64.encode(der)}-----END PUBLIC KEY-----\n"
+    end
+  end
+
+  # The signature of *data* with this key, DER-encoded for EC keys.
+  def sign(digest : String, data : String) : Bytes
+    with_pkey do |pkey|
+      ctx = LibCrypto.evp_md_ctx_new
+      begin
+        size = LibC::SizeT.new(0)
+        ok = LibCrypto.evp_digest_sign_init(ctx, nil, LibCrypto.evp_get_digestbyname(digest), nil, pkey) == 1 &&
+             LibCrypto.evp_digestupdate(ctx, data, data.bytesize) == 1 &&
+             LibCrypto.evp_digest_sign_final(ctx, nil, pointerof(size)) == 1
+        raise "signing failed" unless ok
+        signature = Bytes.new(size)
+        raise "signing failed" unless LibCrypto.evp_digest_sign_final(ctx, signature, pointerof(size)) == 1
+        signature[0, size]
+      ensure
+        LibCrypto.evp_md_ctx_free(ctx)
+      end
+    end
+  end
+
+  private def with_pkey(&)
+    der = Base64.decode(pem.lines.reject(&.starts_with?("-----")).join)
+    pointer = der.to_unsafe
+    pkey = LibCrypto.d2i_autoprivatekey(nil, pointerof(pointer), der.size)
+    raise "invalid private key #{kid}" if pkey.null?
+    begin
+      yield pkey
+    ensure
+      LibCrypto.evp_pkey_free(pkey)
+    end
   end
 end
 
-RSA1  = TestKey.load("rsa1", :rs256)
-RSA2  = TestKey.load("rsa2", :rs256)
-EC256 = TestKey.load("ec256", :es256)
-EC384 = TestKey.load("ec384", :es384)
+# A compact JWS of *claims*, signed by *key* with *alg*: `none` signs with nothing, `HS256` with
+# the public key as the secret (alg confusion). *header* adds header parameters.
+def sign_jwt(claims, key : TestKey = RSA1, alg : String = key.alg, kid : String? = key.kid, **header) : String
+  head = {"alg" => JSON::Any.new(alg), "typ" => JSON::Any.new("JWT")}
+  kid.try { |value| head["kid"] = JSON::Any.new(value) }
+  header.each { |name, value| head[name.to_s] = JSON.parse(value.to_json) }
+  input = [head.to_json, claims.to_json].join('.') { |json| Base64.urlsafe_encode(json, padding: false) }
+  signature =
+    case alg
+    when "none"  then Bytes.empty
+    when "HS256" then OpenSSL::HMAC.digest(:sha256, key.public_pem, input)
+    when .starts_with?("RS")
+      key.sign("SHA#{alg[2..]}", input)
+    else
+      size = alg == "ES256" ? 32 : 48
+      ecdsa_raw(key.sign("SHA#{alg[2..]}", input), size)
+    end
+  "#{input}.#{Base64.urlsafe_encode(signature, padding: false)}"
+end
+
+# The DER-encoded ECDSA *signature* as R and S, each *size* bytes (RFC 7518, section 3.4).
+def ecdsa_raw(signature : Bytes, size : Int32) : Bytes
+  # SEQUENCE { INTEGER r, INTEGER s }: short lengths for P-256 and P-384
+  raise "not a DER sequence" unless signature[0] == 0x30 && signature[1] < 0x80
+  raw = Bytes.new(2 * size)
+  offset = 2
+  2.times do |i|
+    raise "not a DER integer" unless signature[offset] == 0x02
+    length = signature[offset + 1].to_i
+    value = signature[offset + 2, length]
+    value = value[value.size - size..] if value.size > size # a leading zero
+    value.copy_to(raw + ((i + 1) * size - value.size))
+    offset += 2 + length
+  end
+  raw
+end
+
+RSA1  = TestKey.load("rsa1", "RS256")
+RSA2  = TestKey.load("rsa2", "RS256")
+EC256 = TestKey.load("ec256", "ES256")
+EC384 = TestKey.load("ec384", "ES384")
 
 CLIENT_ID = "client"
 # with characters that RFC 6749, section 2.3.1, form-urlencodes for HTTP Basic
@@ -132,7 +215,7 @@ class FakeProvider
     if sign = @sign
       sign.call(claims)
     else
-      JWT.encode(claims, @signing_key.pem, @signing_key.alg, kid: @signing_key.kid)
+      sign_jwt(claims, @signing_key)
     end
   end
 
