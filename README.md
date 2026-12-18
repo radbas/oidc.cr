@@ -14,7 +14,7 @@ It has no dependencies beyond the standard library: ID token signatures are veri
    dependencies:
      radbas-oidc:
        github: radbas/oidc.cr
-       version: ~> 0.1
+       version: ~> 0.4
    ```
 
 2. Run `shards install`
@@ -102,6 +102,37 @@ redirect_to provider.logout_uri(login.tokens.id_token, "https://app.example.com/
 - A `Provider` can be shared between fibers and threads. Its `inspect` leaves out the client secret.
 - HTTP requests to the provider time out after 5 seconds connecting and 10 seconds reading.
 
+## Testing
+
+`Radbas::OIDC::FakeProvider` is a `Provider` for your specs that answers itself instead of over the network, so they run the real checks of the callback without a provider. Require it in your spec helper:
+
+```crystal
+require "radbas-oidc/spec"
+
+provider = Radbas::OIDC::FakeProvider.new # or with issuer:, client_id:, redirect_uri:
+provider.subject = "john"
+provider.email = "john@example.com"
+provider.email_verified = true
+provider.claims = {"name" => JSON::Any.new("John Doe")} # further claims, merged into the defaults
+
+# the application redirects to the authorization URI, which records the request ...
+request = Radbas::OIDC::AuthorizationRequest.new
+provider.authorize_uri(request)
+
+# ... and the provider sends the user back with a code
+params = URI::Params{"state" => request.state, "code" => provider.code(request.state)}
+login = provider.callback(params, request)
+login.claims.subject # => "john"
+
+# a provider that is down: `discover` and `exchange` raise the error while it is set
+provider.error = Radbas::OIDC::ProviderError.new("the provider is down")
+```
+
+- `#discover` returns fixed metadata: the authorization, token and JWKS endpoints under the issuer.
+- `#exchange` takes each code once and checks the PKCE verifier and the nonce of its request. A used or unknown code or a wrong verifier raises `VerificationError` (`invalid_grant`), as does a wrong nonce.
+- The claims are `iss`, `sub`, `aud`, `nonce`, `email` (unless nil) and `email_verified`, then `#claims`, which replace them by name. The tokens are placeholders, without a refresh token.
+- There is no UserInfo or end session endpoint: `#userinfo` raises `ProviderError`, `#logout_uri` returns nil.
+
 ## Development
 
 ```sh
@@ -112,7 +143,7 @@ crystal tool format --check
 bin/ameba
 ```
 
-The specs run a fake provider on `127.0.0.1`. Their test keys are in `spec/fixtures`.
+The library's own specs run a fake provider over HTTP on `127.0.0.1`. Their test keys are in `spec/fixtures`.
 
 [conformance/](conformance/README.md) has a relying party for the OpenID Foundation's conformance suite (the Basic and Config RP plans).
 

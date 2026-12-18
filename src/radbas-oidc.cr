@@ -21,4 +21,19 @@ module Radbas::OIDC
   end
 end
 
-require "./radbas-oidc/*"
+# Not `spec.cr`: specs require it themselves.
+require "./radbas-oidc/authorization_request"
+require "./radbas-oidc/claims"
+require "./radbas-oidc/error_response"
+require "./radbas-oidc/errors"
+require "./radbas-oidc/id_token_verifier"
+require "./radbas-oidc/jws"
+require "./radbas-oidc/login"
+require "./radbas-oidc/metadata"
+require "./radbas-oidc/pkce"
+require "./radbas-oidc/provider"
+require "./radbas-oidc/standard_claims"
+require "./radbas-oidc/token_response"
+require "./radbas-oidc/tokens"
+require "./radbas-oidc/transport"
+require "./radbas-oidc/user_info"
