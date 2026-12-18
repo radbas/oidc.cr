@@ -10,7 +10,7 @@ require "openssl"
 # `Provider` discovers the provider, builds the authorization URI, exchanges the code and returns
 # the verified claims of the ID token. Linking the claims to an account is up to the application.
 module Radbas::OIDC
-  VERSION = "0.3.0"
+  VERSION = "0.4.0"
 
   # Random bytes in a token from `.random_token`.
   TOKEN_BYTES = 32
